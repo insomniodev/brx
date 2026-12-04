@@ -1,0 +1,115 @@
+//! `brx`: print the programming language breakdown of a directory.
+//!
+//! The crate exists to back the `brx` binary, so its public surface is only
+//! what the binary needs: [`run`], its [`Args`] and its [`Error`].
+
+mod cli;
+mod error;
+mod language;
+mod report;
+mod scan;
+
+use std::fs;
+use std::io::Write;
+
+pub use crate::cli::Args;
+pub use crate::error::Error;
+use crate::report::Report;
+
+/// Scan the directory named in `args` and write its breakdown to `out`.
+/// Problems that leave the scan incomplete are reported to `warn`.
+pub fn run(args: &Args, out: &mut impl Write, warn: &mut impl Write) -> Result<(), Error> {
+    if !args.path.is_dir() {
+        return Err(Error::NotADirectory(args.path.clone()));
+    }
+    // The walk reports an unreadable directory as a warning. That suits a
+    // subdirectory, but for the root it would leave an empty report.
+    if let Err(source) = fs::read_dir(&args.path) {
+        return Err(Error::Unreadable {
+            path: args.path.clone(),
+            source,
+        });
+    }
+
+    let scan = scan::scan(&args.path);
+    for warning in &scan.warnings {
+        // Best effort: failing to warn must not cost the user the breakdown.
+        let _ = writeln!(warn, "brx: warning: {warning}");
+    }
+
+    let report = Report::new(&scan);
+    let written = if args.json {
+        report::write_json(&report, out)
+    } else {
+        report::write_list(&report, out)
+    };
+    written.and_then(|()| out.flush()).map_err(Error::Output)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// A writer that fails every time, like a closed or full stream.
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("broken"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("broken"))
+        }
+    }
+
+    /// A directory holding one Rust file and an ignore rule that cannot be
+    /// parsed, so that scanning it yields both a breakdown and a warning.
+    fn dir_with_a_warning() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.path().join(".gitignore"), "[z-a]\n").unwrap();
+        dir
+    }
+
+    fn args(path: &Path) -> Args {
+        Args {
+            path: path.to_path_buf(),
+            json: false,
+        }
+    }
+
+    #[test]
+    fn writes_the_breakdown_to_out_and_warnings_to_warn() {
+        let dir = dir_with_a_warning();
+        let (mut out, mut warn) = (Vec::new(), Vec::new());
+        run(&args(dir.path()), &mut out, &mut warn).unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("Rust  100.0%  █"), "{out}");
+        let warn = String::from_utf8(warn).unwrap();
+        assert!(warn.starts_with("brx: warning: "), "{warn}");
+        assert!(warn.contains(".gitignore"), "{warn}");
+        assert_eq!(warn.lines().count(), 1, "{warn}");
+    }
+
+    #[test]
+    fn a_failed_warning_does_not_stop_the_breakdown() {
+        let dir = dir_with_a_warning();
+        let mut out = Vec::new();
+        run(&args(dir.path()), &mut out, &mut Broken).unwrap();
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_to_out_is_an_output_error() {
+        let dir = dir_with_a_warning();
+        let result = run(&args(dir.path()), &mut Broken, &mut Vec::new());
+        assert!(matches!(result, Err(Error::Output(_))), "{result:?}");
+    }
+}

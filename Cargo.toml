@@ -1,0 +1,21 @@
+[package]
+name = "brx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Print the programming language breakdown of a directory"
+
+[lints.rust]
+missing_docs = "warn"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+ignore = "0.4.35"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"
