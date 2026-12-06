@@ -112,14 +112,32 @@ fn percent(part: u64, whole: u64) -> f64 {
 /// Width, in characters, of the bar drawn for a 100% share.
 const BAR_WIDTH: usize = 24;
 
+/// The narrowest bar drawn to fit a line, below which the line wraps instead.
+const MIN_BAR_WIDTH: usize = 8;
+
+/// Width of what a share line holds between the name and the bar.
+const SHARE_WIDTH: usize = "  100.0%  ".len();
+
 /// Print the report for a terminal: each language's share, then the recent
-/// activity when the report holds it.
-pub fn write_text(report: &Report, out: &mut impl Write) -> io::Result<()> {
-    write_shares(report, out)?;
+/// activity when the report holds it, leaving out what does not fit in
+/// lines of `width` characters when that is known.
+pub fn write_text(report: &Report, width: Option<usize>, out: &mut impl Write) -> io::Result<()> {
+    let width = width.unwrap_or(usize::MAX);
+    let name_width = name_width(report);
+    let bar_width = width
+        .saturating_sub(name_width + SHARE_WIDTH)
+        .clamp(MIN_BAR_WIDTH, BAR_WIDTH);
+    // The counts go first, so that the bars only shrink once they are gone.
+    let counts = count_widths(report).filter(|&(files, lines)| {
+        let counts = "  ".len() + count_width(files) + "  ".len() + count_width(lines);
+        name_width + SHARE_WIDTH + BAR_WIDTH + counts <= width
+    });
+    write_shares(report, bar_width, counts, out)?;
     let activity = report.detail.as_ref().and_then(|d| d.activity.as_ref());
     if let Some(activity) = activity {
         writeln!(out)?;
-        write_activity(activity, name_width(report), out)?;
+        let label_width = name_width + SHARE_WIDTH;
+        write_activity(activity, label_width, bar_width, width, out)?;
     }
     Ok(())
 }
@@ -130,10 +148,40 @@ fn name_width(report: &Report) -> usize {
     names.map(|row| row.name.chars().count()).max().unwrap_or(0)
 }
 
-/// Print each language's share, one per line, largest first, with its
-/// files and lines after the bar when the report is detailed, or say why
-/// there are no shares to print.
-fn write_shares(report: &Report, out: &mut impl Write) -> io::Result<()> {
+/// Widths of the widest file and line counts, as numbers, in a detailed
+/// report.
+fn count_widths(report: &Report) -> Option<(usize, usize)> {
+    let details = || {
+        report
+            .languages
+            .iter()
+            .filter_map(|row| row.detail.as_ref())
+    };
+    let widest = |stat: fn(&Stats) -> u64| {
+        details()
+            .map(|d| grouped(stat(&d.stats)).len())
+            .max()
+            .unwrap_or(0)
+    };
+    details().next()?;
+    Some((widest(|stats| stats.files), widest(|stats| stats.lines)))
+}
+
+/// Width of a count written by `count` with a number `width` wide.
+fn count_width(width: usize) -> usize {
+    width + " lines".len()
+}
+
+/// Print each language's share, one per line, largest first, with a bar
+/// `bar_width` wide for a 100% share and, given `counts`, the widths of its
+/// files and lines, those after the bar, or say why there are no shares to
+/// print.
+fn write_shares(
+    report: &Report,
+    bar_width: usize,
+    counts: Option<(usize, usize)>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     if report.languages.is_empty() {
         return writeln!(out, "No recognized source files.");
     }
@@ -141,25 +189,15 @@ fn write_shares(report: &Report, out: &mut impl Write) -> io::Result<()> {
     if report.languages.iter().all(|row| row.percent == 0.0) {
         return writeln!(out, "Every recognized source file is empty.");
     }
-    let width = |cell: &dyn Fn(&Row) -> usize| report.languages.iter().map(cell).max().unwrap_or(0);
     let name_width = name_width(report);
-    let stat_width = |stat: fn(&Stats) -> u64| {
-        width(&|row| {
-            row.detail
-                .as_ref()
-                .map_or(0, |d| grouped(stat(&d.stats)).len())
-        })
-    };
-    let files_width = stat_width(|stats| stats.files);
-    let lines_width = stat_width(|stats| stats.lines);
     for row in &report.languages {
         let mut line = format!(
-            "{:<name_width$}  {:>5.1}%  {:<BAR_WIDTH$}",
+            "{:<name_width$}  {:>5.1}%  {:<bar_width$}",
             row.name,
             row.percent,
-            bar(row.percent)
+            bar(row.percent, bar_width)
         );
-        if let Some(detail) = &row.detail {
+        if let (Some(detail), Some((files_width, lines_width))) = (&row.detail, counts) {
             line += &format!(
                 "  {}  {}",
                 count(detail.stats.files, files_width, "file"),
@@ -172,10 +210,16 @@ fn write_shares(report: &Report, out: &mut impl Write) -> io::Result<()> {
 }
 
 /// Print the commits of each day, or of each week once those reach back
-/// over half of the line or the days have none, as a sparkline that starts
-/// under the bars of a report whose names are `name_width` wide, followed
-/// by their total.
-fn write_activity(activity: &Activity, name_width: usize, out: &mut impl Write) -> io::Result<()> {
+/// over half of the line or the days have none, as a sparkline of the
+/// latest `bar_width` of them that starts `label_width` characters in,
+/// under the bars, followed by their total when it fits in `width`.
+fn write_activity(
+    activity: &Activity,
+    label_width: usize,
+    bar_width: usize,
+    width: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let total = |periods: &[u64]| periods.iter().sum::<u64>();
     let (days, weeks) = (&activity.daily_commits, &activity.weekly_commits);
     let older_half = &weeks[..weeks.len() / 2];
@@ -184,17 +228,18 @@ fn write_activity(activity: &Activity, name_width: usize, out: &mut impl Write) 
     } else {
         (days, "days")
     };
-    // The bars start after the name, the share and the gaps around it.
-    let label_width = name_width + "  100.0%  ".len();
-    let commits = count(total(periods), 0, "commit");
-    writeln!(
-        out,
-        "{:<label_width$}{}  {} in the last {} {unit}",
-        "Activity",
-        sparkline(periods),
+    let shown = &periods[periods.len().saturating_sub(bar_width)..];
+    let mut line = format!("{:<label_width$}{}", "Activity", sparkline(shown));
+    let commits = count(total(shown), 0, "commit");
+    let commits = format!(
+        "  {} in the last {} {unit}",
         commits.trim_end(),
-        periods.len()
-    )
+        shown.len()
+    );
+    if line.chars().count() + commits.len() <= width {
+        line += &commits;
+    }
+    writeln!(out, "{line}")
 }
 
 /// Draw each count as a block as tall as its share of the largest count,
@@ -236,10 +281,11 @@ fn grouped(n: u64) -> String {
     grouped
 }
 
-/// Draw a share as a bar of block characters, in eighths of a cell.
-fn bar(percent: f64) -> String {
+/// Draw a share as a bar of block characters, in eighths of a cell, that
+/// is `width` cells for a 100% share.
+fn bar(percent: f64, width: usize) -> String {
     const PARTIAL: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-    let eighths = (percent.clamp(0.0, 100.0) / 100.0 * (BAR_WIDTH * 8) as f64).round() as usize;
+    let eighths = (percent.clamp(0.0, 100.0) / 100.0 * (width * 8) as f64).round() as usize;
     let (full, rest) = (eighths / 8, eighths % 8);
     let mut bar = "█".repeat(full);
     if rest > 0 {
@@ -286,8 +332,13 @@ mod tests {
     }
 
     fn text(report: &Report) -> String {
+        text_in(report, None)
+    }
+
+    /// The text of `report` in lines `width` characters wide, if given.
+    fn text_in(report: &Report, width: Option<usize>) -> String {
         let mut out = Vec::new();
-        write_text(report, &mut out).unwrap();
+        write_text(report, width, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -468,6 +519,58 @@ mod tests {
     }
 
     #[test]
+    fn narrow_text_drops_the_counts_then_shrinks_the_bars() {
+        let languages = || vec![found("Rust", 1), found("Python", 3)];
+        let full = "█".repeat(BAR_WIDTH);
+        let detailed = text_in(&report(vec![found("Rust", 3)], true), Some(56));
+        assert_eq!(
+            detailed,
+            format!("Rust  100.0%  {full}  1 file   3 lines\n")
+        );
+        let detailed = text_in(&report(vec![found("Rust", 3)], true), Some(55));
+        assert_eq!(detailed, format!("Rust  100.0%  {full}\n"));
+        // The plain lines are 40 wide with a full bar.
+        assert_eq!(
+            text_in(&report(languages(), false), Some(40)),
+            text(&report(languages(), false))
+        );
+        assert_eq!(
+            text_in(&report(languages(), true), Some(28)),
+            "Python   75.0%  █████████\nRust     25.0%  ███\n"
+        );
+        // Below the narrowest bar, the lines are left to wrap.
+        assert_eq!(
+            text_in(&report(languages(), true), Some(10)),
+            "Python   75.0%  ██████\nRust     25.0%  ██\n"
+        );
+    }
+
+    #[test]
+    fn narrow_text_drops_the_total_then_the_oldest_activity() {
+        let report = report_with_activity(&[0], &[1, 8, 4, 0, 1]);
+        let last = |width| {
+            text_in(&report, Some(width))
+                .lines()
+                .last()
+                .unwrap()
+                .to_owned()
+        };
+        // The line is 51 wide with everything.
+        assert_eq!(
+            last(51),
+            "Activity      ▁█▄·▁  14 commits in the last 5 weeks"
+        );
+        assert_eq!(last(50), "Activity      ▁█▄·▁");
+        let weeks: Vec<u64> = (1..=24).collect();
+        let report = report_with_activity(&[0], &weeks);
+        let last = text_in(&report, Some(4 + SHARE_WIDTH + 10));
+        assert_eq!(
+            last.lines().last().unwrap(),
+            format!("Activity      {}", sparkline(&weeks[14..]))
+        );
+    }
+
+    #[test]
     fn text_draws_activity_when_there_are_no_shares() {
         let mut report = report_with_activity(&[0], &[1, 0, 0]);
         report.languages.clear();
@@ -527,9 +630,10 @@ mod tests {
 
     #[test]
     fn bars_scale_and_never_vanish() {
-        assert_eq!(bar(100.0), "█".repeat(BAR_WIDTH));
-        assert_eq!(bar(50.0), "█".repeat(BAR_WIDTH / 2));
-        assert_eq!(bar(0.1), "▏");
-        assert_eq!(bar(0.0), "");
+        assert_eq!(bar(100.0, BAR_WIDTH), "█".repeat(BAR_WIDTH));
+        assert_eq!(bar(50.0, BAR_WIDTH), "█".repeat(BAR_WIDTH / 2));
+        assert_eq!(bar(50.0, 8), "████");
+        assert_eq!(bar(0.1, BAR_WIDTH), "▏");
+        assert_eq!(bar(0.0, BAR_WIDTH), "");
     }
 }

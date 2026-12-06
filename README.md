@@ -60,6 +60,12 @@ Shell         1.0%  ▎                          1 file      20 lines
 Activity            ▂▁··▃▅▂·▁▁▂▄█▆▃▁··▂▃▁▂▅▃  88 commits in the last 24 weeks
 ```
 
+On a terminal, text keeps each line within its width. When a line would
+wrap, `brx` leaves out each language's files and lines, and the commit
+total after the activity. If that is not enough, it narrows the bars, down
+to 8 cells, and the activity with them, which then shows only the latest
+days or weeks. Output to a pipe or a file is never trimmed, nor is JSON.
+
 `-f json`, or `--format json`, prints the same breakdown as JSON:
 
 ```

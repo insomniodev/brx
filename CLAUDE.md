@@ -9,7 +9,8 @@ is organized and the conventions to keep.
 The package, library and binary are all named `brx`.
 Each module owns one concern, and data flows one way through them:
 
-- `src/main.rs` parses arguments, calls `run`, maps errors to an exit code.
+- `src/main.rs` parses arguments, measures the terminal stdout writes to,
+  calls `run`, maps errors to an exit code.
   Nothing else lives here.
 - `src/lib.rs` has `run`, which wires the modules together. It writes only to
   the `out` and `warn` writers it is given, never to stdout/stderr directly.
@@ -40,7 +41,9 @@ Each module owns one concern, and data flows one way through them:
   reject unsorted names and any extension, file name or interpreter claimed
   twice.
 - Renderers take `&Report` and `&mut impl Write` and return `io::Result`.
-  They print what the report holds and take no options of their own.
+  They print what the report holds and take no options of their own,
+  except the line width `write_text` fits its text to, as the
+  [README](README.md#usage) describes.
 - A report holds each language's name and share; everything else is detail,
   kept only with `-l`. A new field goes in `RowDetail` (per language) or
   `Summary` (whole scan), which JSON then writes on its own. Text shows a
