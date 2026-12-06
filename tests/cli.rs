@@ -3,7 +3,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use assert_cmd::Command;
@@ -33,43 +33,76 @@ fn brx_cmd(dir: &Path) -> Command {
     cmd
 }
 
-/// Run `git` with `args` in `dir`, with an identity to commit as, and say
-/// whether it succeeded. Commits it makes are dated `days_ago`.
-fn git(dir: &Path, args: &[&str], days_ago: u32) -> bool {
+/// Environment variables that point git at one repository whatever
+/// directory it runs in, as `git rev-parse --local-env-vars` lists them.
+const REPOSITORY_VARIABLES: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// Run `git` with `args` in `dir`, with an identity to commit as and no
+/// other repository named by the environment. Commits it makes are dated
+/// `days_ago`.
+fn git(dir: &Path, args: &[&str], days_ago: u32) -> io::Result<Output> {
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
     // Some hours more keep the commit clear of the edges of its day.
     let age = DAY * days_ago + if days_ago > 0 { DAY / 2 } else { DAY / 24 };
     let date = SystemTime::now() - age;
     let date = date.duration_since(UNIX_EPOCH).unwrap().as_secs();
     let date = format!("@{date} +0000");
-    std::process::Command::new("git")
-        .current_dir(dir)
+    let mut git = std::process::Command::new("git");
+    for variable in REPOSITORY_VARIABLES {
+        git.env_remove(variable);
+    }
+    git.current_dir(dir)
         .args(["-c", "user.name=brx", "-c", "user.email=brx@example.com"])
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .stdin(Stdio::null())
+        .output()
+}
+
+/// Fail the test, showing what git said, unless `output` is a success.
+fn assert_git_succeeded(output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "git failed: {stderr}");
 }
 
 /// Commit every change under `dir`, dated `days_ago`.
 fn commit_all(dir: &Path, days_ago: u32) {
-    assert!(git(dir, &["add", "--all"], days_ago));
-    assert!(git(dir, &["commit", "--message", "change"], days_ago));
+    assert_git_succeeded(&git(dir, &["add", "--all"], days_ago).unwrap());
+    assert_git_succeeded(&git(dir, &["commit", "--message", "change"], days_ago).unwrap());
 }
 
 /// Like `fixture`, in a new git repository with nothing committed, or `None`
-/// where git is not installed, so that tests that need it can skip.
+/// where git is not installed, so that tests that need it can skip. A git
+/// that is installed and fails is a failure of the test.
 fn repository(files: &[(&str, &str)]) -> Option<TempDir> {
     let dir = fixture(files);
-    if git(dir.path(), &["init"], 0) {
-        Some(dir)
-    } else {
-        eprintln!("skipped: git is not installed");
-        None
+    match git(dir.path(), &["init"], 0) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("skipped: git is not installed");
+            None
+        }
+        result => {
+            assert_git_succeeded(&result.unwrap());
+            Some(dir)
+        }
     }
 }
 
@@ -312,6 +345,30 @@ fn activity_covers_only_the_scanned_directory() {
     let commits = |args: &[&str]| commits(&json(dir.path(), args), "weekly_commits")[23];
     assert_eq!(commits(&["-l"]), 2);
     assert_eq!(commits(&["-l", "sub"]), 1);
+}
+
+#[test]
+fn activity_is_of_the_scanned_directory_whatever_the_environment_names() {
+    let files = [("main.rs", "fn main() {}\n")];
+    let (Some(scanned), Some(other)) = (repository(&files), repository(&files)) else {
+        return;
+    };
+    commit_all(scanned.path(), 0);
+    commit_all(other.path(), 0);
+    fs::write(other.path().join("a.rs"), "fn a() {}\n").unwrap();
+    commit_all(other.path(), 0);
+
+    // What git sets for a hook that runs in `other`.
+    let output = brx_cmd(scanned.path())
+        .args(["-l", "-f", "json"])
+        .env("GIT_DIR", other.path().join(".git"))
+        .env("GIT_WORK_TREE", other.path())
+        .env("GIT_INDEX_FILE", other.path().join(".git/index"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(commits(&report, "weekly_commits")[23], 1, "{report}");
 }
 
 #[test]

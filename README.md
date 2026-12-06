@@ -128,7 +128,7 @@ from the moment of the scan, so the last of each always ends now.
 
 JSON holds both scales. Text draws one, as blocks scaled to the busiest
 day or week with a dot where there were no commits. It draws the days
-until the commits reach back more than 12 weeks, which fills over half of
+until the commits reach back at least 12 weeks, which fills over half of
 the line of weeks, and the weeks from then on, or when the days are empty.
 
 ```

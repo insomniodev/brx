@@ -49,8 +49,8 @@ pub struct Summary {
     pub total: Stats,
     /// Files that matched no known language.
     pub unrecognized_files: u64,
-    /// Recent work on the directory, when git could tell. `Report::new`
-    /// leaves it out: the scan does not know it.
+    /// Recent work on the directory, which `run` adds when git can tell,
+    /// the scan not knowing it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<Activity>,
 }
@@ -171,10 +171,10 @@ fn write_shares(report: &Report, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Print the commits of each day or week as a sparkline that starts under
-/// the bars of a report whose names are `name_width` wide, followed by
-/// their total. Weeks are drawn once their commits reach back over half
-/// of the line, or when the days have none to draw.
+/// Print the commits of each day, or of each week once those reach back
+/// over half of the line or the days have none, as a sparkline that starts
+/// under the bars of a report whose names are `name_width` wide, followed
+/// by their total.
 fn write_activity(activity: &Activity, name_width: usize, out: &mut impl Write) -> io::Result<()> {
     let total = |periods: &[u64]| periods.iter().sum::<u64>();
     let (days, weeks) = (&activity.daily_commits, &activity.weekly_commits);
