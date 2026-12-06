@@ -43,7 +43,17 @@ cargo install --path .
 ## Usage
 
 ```
-brx [--json] [PATH]
+brx [-l | --json] [PATH]
+```
+
+`-l`, or `--long`, adds each language's files and lines to its line:
+
+```
+$ brx -l
+Rust         62.0%  ██████████████▉           14 files  1,240 lines
+TypeScript   30.5%  ███████▍                   9 files    610 lines
+CSS           6.5%  █▌                         3 files    130 lines
+Shell         1.0%  ▎                          1 file      20 lines
 ```
 
 `--json` prints files, lines, bytes and share per language, with totals and

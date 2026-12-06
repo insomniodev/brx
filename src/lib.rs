@@ -40,6 +40,8 @@ pub fn run(args: &Args, out: &mut impl Write, warn: &mut impl Write) -> Result<(
     let report = Report::new(&scan);
     let written = if args.json {
         report::write_json(&report, out)
+    } else if args.long {
+        report::write_long(&report, out)
     } else {
         report::write_list(&report, out)
     };
@@ -80,6 +82,7 @@ mod tests {
     fn args(path: &Path) -> Args {
         Args {
             path: path.to_path_buf(),
+            long: false,
             json: false,
         }
     }

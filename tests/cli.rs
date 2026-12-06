@@ -146,6 +146,37 @@ fn prints_shares_by_default() {
 }
 
 #[test]
+fn long_adds_files_and_lines_to_each_line() {
+    let dir = fixture(&[
+        ("main.rs", "fn main() {}\n"),
+        ("a.py", "a = 1\n"),
+        ("b.py", "b = 2\nc = 3\n"),
+    ]);
+    for flag in ["-l", "--long"] {
+        let output = brx_cmd(dir.path()).arg(flag).output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        assert!(lines[0].starts_with("Python   75.0%  █"), "{stdout}");
+        assert!(lines[0].ends_with("  2 files  3 lines"), "{stdout}");
+        assert!(lines[1].starts_with("Rust     25.0%  █"), "{stdout}");
+        assert!(lines[1].ends_with("  1 file   1 line"), "{stdout}");
+    }
+}
+
+#[test]
+fn long_and_json_cannot_be_combined() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
+    brx_cmd(dir.path())
+        .args(["--long", "--json"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("cannot be used with"));
+}
+
+#[test]
 fn says_so_when_nothing_is_recognized() {
     let dir = fixture(&[("notes", "plain\n")]);
     brx_cmd(dir.path())

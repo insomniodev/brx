@@ -86,28 +86,69 @@ const BAR_WIDTH: usize = 24;
 /// Print each language's share, one per line, largest first, or say why
 /// there are no shares to print.
 pub fn write_list(report: &Report, out: &mut impl Write) -> io::Result<()> {
+    write_rows(report, false, out)
+}
+
+/// Print what [`write_list`] does, with each language's files and lines on
+/// its line after the bar.
+pub fn write_long(report: &Report, out: &mut impl Write) -> io::Result<()> {
+    write_rows(report, true, out)
+}
+
+/// Print one line per language with its share and bar, and with `long` its
+/// files and lines too, or say why there are no shares to print.
+fn write_rows(report: &Report, long: bool, out: &mut impl Write) -> io::Result<()> {
     if report.languages.is_empty() {
         return writeln!(out, "No recognized source files.");
     }
     if report.total.lines == 0 {
         return writeln!(out, "Every recognized source file is empty.");
     }
-    let name_width = report
-        .languages
-        .iter()
-        .map(|row| row.name.chars().count())
-        .max()
-        .unwrap_or(0);
+    let width = |cell: fn(&Row) -> usize| report.languages.iter().map(cell).max().unwrap_or(0);
+    let name_width = width(|row| row.name.chars().count());
+    let files_width = width(|row| grouped(row.stats.files).len());
+    let lines_width = width(|row| grouped(row.stats.lines).len());
     for row in &report.languages {
-        let line = format!(
-            "{:<name_width$}  {:>5.1}%  {}",
+        let mut line = format!(
+            "{:<name_width$}  {:>5.1}%  {:<BAR_WIDTH$}",
             row.name,
             row.percent,
             bar(row.percent)
         );
+        if long {
+            line += &format!(
+                "  {}  {}",
+                count(row.stats.files, files_width, "file"),
+                count(row.stats.lines, lines_width, "line")
+            );
+        }
         writeln!(out, "{}", line.trim_end())?;
     }
     Ok(())
+}
+
+/// Write `n` grouped and right-aligned to `width`, followed by `unit`, made
+/// plural unless `n` is 1 and padded so the columns after it stay aligned.
+fn count(n: u64, width: usize, unit: &str) -> String {
+    let unit = if n == 1 {
+        format!("{unit} ")
+    } else {
+        format!("{unit}s")
+    };
+    format!("{:>width$} {unit}", grouped(n))
+}
+
+/// Write `n` with a comma between each group of three digits.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::with_capacity(digits.len() * 4 / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 /// Draw a share as a bar of block characters, in eighths of a cell.
@@ -162,6 +203,12 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    fn long(report: &Report) -> String {
+        let mut out = Vec::new();
+        write_long(report, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
     fn ranks_by_lines_then_by_name() {
         let report = report(vec![
@@ -196,11 +243,49 @@ mod tests {
     #[test]
     fn list_aligns_names_and_draws_bars() {
         let report = report(vec![found("Rust", 1), found("Python", 3)]);
-        let half_bar = "█".repeat(BAR_WIDTH / 4);
+        let quarter = "█".repeat(BAR_WIDTH / 4);
         assert_eq!(
             list(&report),
-            format!("Python   75.0%  {half_bar}{half_bar}{half_bar}\nRust     25.0%  {half_bar}\n")
+            format!(
+                "Python   75.0%  {}\nRust     25.0%  {quarter}\n",
+                quarter.repeat(3)
+            )
         );
+    }
+
+    #[test]
+    fn long_adds_aligned_counts_after_the_bar() {
+        let mut languages = vec![found("Rust", 7), found("JavaScript", 123_456)];
+        languages[1].1.files = 12;
+        let long = long(&report(languages));
+        let full = "█".repeat(BAR_WIDTH);
+        let sliver = format!("{:<BAR_WIDTH$}", "▏");
+        let lines: Vec<_> = long.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                format!("JavaScript  100.0%  {full}  12 files  123,456 lines"),
+                format!("Rust          0.0%  {sliver}   1 file         7 lines"),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_explains_a_breakdown_with_no_shares() {
+        assert_eq!(
+            long(&report(vec![found("Markdown", 9)])),
+            "No recognized source files.\n"
+        );
+    }
+
+    #[test]
+    fn counts_group_digits_and_agree_in_number() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(count(1, 3, "file"), "  1 file ");
+        assert_eq!(count(1_000, 5, "line"), "1,000 lines");
     }
 
     #[test]

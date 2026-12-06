@@ -12,6 +12,10 @@ pub struct Args {
     #[arg(default_value = ".")]
     pub path: PathBuf,
 
+    /// Also print files and lines per language.
+    #[arg(short, long, conflicts_with = "json")]
+    pub long: bool,
+
     /// Print files, lines, bytes and share per language as JSON.
     #[arg(long)]
     pub json: bool,

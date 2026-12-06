@@ -20,7 +20,8 @@ Each module owns one concern, and data flows one way through them:
 - `src/scan.rs` walks the tree in parallel and returns raw `Scan` totals.
   It neither filters by kind nor ranks languages: that is reporting.
 - `src/report.rs` turns a `Scan` into a ranked `Report` and renders it
-  (`write_list`, `write_json`). All wording of the breakdown lives here.
+  (`write_list`, `write_long`, `write_json`). All wording of the breakdown
+  lives here.
 - `src/error.rs` is the single `Error` enum for failures that stop a run.
   Its `Display` leaves the cause to `source`; `main` prints both.
   A problem that only leaves something out of the totals (an unreadable file
