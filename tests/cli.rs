@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use assert_cmd::Command;
 use predicates::str::contains;
@@ -21,11 +22,66 @@ fn fixture(files: &[(&str, &str)]) -> TempDir {
     dir
 }
 
-/// A `brx` command that runs in `dir`.
+/// A `brx` command that runs in `dir`, where git sees no repository above
+/// `dir`, so that one around the temporary directory cannot add activity.
 fn brx_cmd(dir: &Path) -> Command {
     let mut cmd = Command::cargo_bin("brx").unwrap();
     cmd.current_dir(dir);
+    // Git compares the ceiling with the resolved path it is searching from.
+    let dir = dir.canonicalize().unwrap();
+    cmd.env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap());
     cmd
+}
+
+/// Run `git` with `args` in `dir`, with an identity to commit as, and say
+/// whether it succeeded. Commits it makes are dated `days_ago`.
+fn git(dir: &Path, args: &[&str], days_ago: u32) -> bool {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    // Some hours more keep the commit clear of the edges of its day.
+    let age = DAY * days_ago + if days_ago > 0 { DAY / 2 } else { DAY / 24 };
+    let date = SystemTime::now() - age;
+    let date = date.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let date = format!("@{date} +0000");
+    std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=brx", "-c", "user.email=brx@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Commit every change under `dir`, dated `days_ago`.
+fn commit_all(dir: &Path, days_ago: u32) {
+    assert!(git(dir, &["add", "--all"], days_ago));
+    assert!(git(dir, &["commit", "--message", "change"], days_ago));
+}
+
+/// Like `fixture`, in a new git repository with nothing committed, or `None`
+/// where git is not installed, so that tests that need it can skip.
+fn repository(files: &[(&str, &str)]) -> Option<TempDir> {
+    let dir = fixture(files);
+    if git(dir.path(), &["init"], 0) {
+        Some(dir)
+    } else {
+        eprintln!("skipped: git is not installed");
+        None
+    }
+}
+
+/// The commits of each period on one `scale` of a detailed report's
+/// activity, oldest first.
+fn commits(report: &Value, scale: &str) -> Vec<u64> {
+    report["activity"][scale]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commits| commits.as_u64().unwrap())
+        .collect()
 }
 
 /// Run `brx` with `args` in `dir` and parse its JSON output.
@@ -167,6 +223,135 @@ fn long_adds_files_and_lines_to_each_line() {
         assert!(lines[1].starts_with("Rust     25.0%  █"), "{stdout}");
         assert!(lines[1].ends_with("  1 file   1 line"), "{stdout}");
     }
+}
+
+#[test]
+fn long_adds_recent_activity_in_a_git_repository() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(dir.path(), 30 * 7);
+    fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    commit_all(dir.path(), 2 * 7);
+    fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+    commit_all(dir.path(), 0);
+    fs::write(dir.path().join("c.rs"), "fn c() {}\n").unwrap();
+    commit_all(dir.path(), 0);
+
+    // The commit of 30 weeks ago is too old to show.
+    let mut expected = vec![0; 24];
+    expected[21] = 1;
+    expected[23] = 2;
+    let report = json(dir.path(), &["-l"]);
+    assert_eq!(commits(&report, "weekly_commits"), expected);
+    // No commit is in the older half of the weeks, so text draws the days.
+    expected[21] = 0;
+    expected[9] = 1;
+    assert_eq!(commits(&report, "daily_commits"), expected);
+
+    let output = brx_cmd(dir.path()).arg("-l").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_eq!(lines[1], "", "{stdout}");
+    let bars = lines[0].find('█').unwrap();
+    let spark = format!("{}▄{}█", "·".repeat(9), "·".repeat(13));
+    assert_eq!(
+        lines[2],
+        format!(
+            "{:<bars$}{spark}  3 commits in the last 24 days",
+            "Activity"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn activity_moves_up_to_weeks_once_they_fill_half_the_line() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(dir.path(), 13 * 7);
+    fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    commit_all(dir.path(), 0);
+
+    let output = brx_cmd(dir.path()).arg("-l").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let spark = format!("{}█{}█", "·".repeat(10), "·".repeat(12));
+    let activity = stdout.lines().last().unwrap();
+    assert!(
+        activity.ends_with(&format!("{spark}  2 commits in the last 24 weeks")),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn activity_is_a_detail() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(dir.path(), 0);
+    let report = json(dir.path(), &[]);
+    assert!(report.get("activity").is_none(), "{report}");
+    let output = brx_cmd(dir.path()).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
+
+#[test]
+fn activity_covers_only_the_scanned_directory() {
+    let Some(dir) = repository(&[("sub/main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(dir.path(), 0);
+    fs::write(dir.path().join("top.rs"), "fn top() {}\n").unwrap();
+    commit_all(dir.path(), 0);
+
+    let commits = |args: &[&str]| commits(&json(dir.path(), args), "weekly_commits")[23];
+    assert_eq!(commits(&["-l"]), 2);
+    assert_eq!(commits(&["-l", "sub"]), 1);
+}
+
+#[test]
+fn leaves_activity_out_without_a_repository() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
+    let report = json(dir.path(), &["-l"]);
+    assert!(report.get("activity").is_none(), "{report}");
+    let output = brx_cmd(dir.path()).arg("-l").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
+
+#[test]
+fn leaves_activity_out_before_the_first_commit() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    let report = json(dir.path(), &["-l"]);
+    assert!(report.get("activity").is_none(), "{report}");
+}
+
+#[test]
+fn leaves_activity_out_when_git_is_not_installed() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(dir.path(), 0);
+    // A search path that holds no programs at all.
+    let output = brx_cmd(dir.path())
+        .args(["-l", "-f", "json"])
+        .env("PATH", dir.path().join("no-programs"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report.get("activity").is_none(), "{report}");
+    assert_eq!(names(&report), ["Rust"]);
 }
 
 #[test]

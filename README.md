@@ -47,7 +47,8 @@ brx [-l] [-f text|json] [PATH]
 ```
 
 By default `brx` prints each language's share. `-l`, or `--long`, adds the
-details: in text, each language's files and lines after its bar.
+details: in text, each language's files and lines after its bar, and then
+the directory's [recent activity](#activity).
 
 ```
 $ brx -l
@@ -55,6 +56,8 @@ Rust         62.0%  ██████████████▉           14 f
 TypeScript   30.5%  ███████▍                   9 files    610 lines
 CSS           6.5%  █▌                         3 files    130 lines
 Shell         1.0%  ▎                          1 file      20 lines
+
+Activity            ▂▁··▃▅▂·▁▁▂▄█▆▃▁··▂▃▁▂▅▃  88 commits in the last 24 weeks
 ```
 
 `-f json`, or `--format json`, prints the same breakdown as JSON:
@@ -76,7 +79,8 @@ $ brx -f json
 ```
 
 With `-l`, JSON holds every detail `brx` has: each language's kind, files,
-lines and bytes, the totals, and the count of unrecognized files. Fields
+lines and bytes, the totals, the count of unrecognized files, and the
+[activity](#activity) as `activity` when there is one. Fields
 added in later versions appear here too.
 
 ```
@@ -113,6 +117,27 @@ A file or subdirectory that cannot be read, or an ignore rule that cannot be
 parsed, is reported on stderr as a `brx: warning:` line. The rest is still
 counted and the exit status stays 0. `brx` fails, with exit status 1, when
 `PATH` is not a directory it can read or the output cannot be written.
+
+## Activity
+
+Inside a git repository, the details end with the commits that changed
+anything under the scanned directory, counted on two scales, oldest first:
+`daily_commits` for each of the last 24 days and `weekly_commits` for each
+of the last 24 weeks. A day is 24 hours and a week seven days, counted back
+from the moment of the scan, so the last of each always ends now.
+
+JSON holds both scales. Text draws one, as blocks scaled to the busiest
+day or week with a dot where there were no commits. It draws the days
+until the commits reach back more than 12 weeks, which fills over half of
+the line of weeks, and the weeks from then on, or when the days are empty.
+
+```
+Activity            ··············▃·····▁▅██  21 commits in the last 24 days
+```
+
+`brx` asks the `git` program for this. The activity is left out, without a
+warning, when `git` is not installed or the directory is not in a repository
+that has commits.
 
 ## Try it from a checkout
 

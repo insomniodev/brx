@@ -20,6 +20,10 @@ Each module owns one concern, and data flows one way through them:
   (`from_path`, `from_shebang`).
 - `src/scan.rs` walks the tree in parallel and returns raw `Scan` totals.
   It neither filters by kind nor ranks languages: that is reporting.
+- `src/activity.rs` asks the `git` program for the directory's recent
+  commits and returns them as an `Activity`, or `None` in the cases the
+  [README](README.md#activity) lists. `run` fetches it only for a detailed
+  report and puts it in the `Summary`.
 - `src/report.rs` turns a `Scan` into a ranked `Report` and renders it
   (`write_text`, `write_json`). All wording of the breakdown lives here.
 - `src/error.rs` is the single `Error` enum for failures that stop a run.
@@ -52,6 +56,8 @@ Each module owns one concern, and data flows one way through them:
   tested through the binary in `tests/cli.rs` with the `fixture` helper.
   Tests that need an unreadable path go through `while_unreadable`, which
   skips them for a user that permissions do not stop, such as root.
+  Tests that need git history build it with `repository` and `commit_all`,
+  and skip when `repository` finds no git.
 - Before finishing a change: `cargo fmt`, `cargo clippy --all-targets` with no
   warnings, and `cargo test`. CI runs the same three and fails on any
   warning.

@@ -4,6 +4,7 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
+use crate::activity::Activity;
 use crate::language::Kind;
 use crate::scan::{Scan, Stats};
 
@@ -48,6 +49,10 @@ pub struct Summary {
     pub total: Stats,
     /// Files that matched no known language.
     pub unrecognized_files: u64,
+    /// Recent work on the directory, when git could tell. `Report::new`
+    /// leaves it out: the scan does not know it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
 }
 
 impl Report {
@@ -89,6 +94,7 @@ impl Report {
             detail: detailed.then_some(Summary {
                 total,
                 unrecognized_files: scan.unrecognized,
+                activity: None,
             }),
         }
     }
@@ -106,10 +112,28 @@ fn percent(part: u64, whole: u64) -> f64 {
 /// Width, in characters, of the bar drawn for a 100% share.
 const BAR_WIDTH: usize = 24;
 
+/// Print the report for a terminal: each language's share, then the recent
+/// activity when the report holds it.
+pub fn write_text(report: &Report, out: &mut impl Write) -> io::Result<()> {
+    write_shares(report, out)?;
+    let activity = report.detail.as_ref().and_then(|d| d.activity.as_ref());
+    if let Some(activity) = activity {
+        writeln!(out)?;
+        write_activity(activity, name_width(report), out)?;
+    }
+    Ok(())
+}
+
+/// Width, in characters, of the longest language name in the report.
+fn name_width(report: &Report) -> usize {
+    let names = report.languages.iter();
+    names.map(|row| row.name.chars().count()).max().unwrap_or(0)
+}
+
 /// Print each language's share, one per line, largest first, with its
 /// files and lines after the bar when the report is detailed, or say why
 /// there are no shares to print.
-pub fn write_text(report: &Report, out: &mut impl Write) -> io::Result<()> {
+fn write_shares(report: &Report, out: &mut impl Write) -> io::Result<()> {
     if report.languages.is_empty() {
         return writeln!(out, "No recognized source files.");
     }
@@ -118,7 +142,7 @@ pub fn write_text(report: &Report, out: &mut impl Write) -> io::Result<()> {
         return writeln!(out, "Every recognized source file is empty.");
     }
     let width = |cell: &dyn Fn(&Row) -> usize| report.languages.iter().map(cell).max().unwrap_or(0);
-    let name_width = width(&|row| row.name.chars().count());
+    let name_width = name_width(report);
     let stat_width = |stat: fn(&Stats) -> u64| {
         width(&|row| {
             row.detail
@@ -145,6 +169,47 @@ pub fn write_text(report: &Report, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "{}", line.trim_end())?;
     }
     Ok(())
+}
+
+/// Print the commits of each day or week as a sparkline that starts under
+/// the bars of a report whose names are `name_width` wide, followed by
+/// their total. Weeks are drawn once their commits reach back over half
+/// of the line, or when the days have none to draw.
+fn write_activity(activity: &Activity, name_width: usize, out: &mut impl Write) -> io::Result<()> {
+    let total = |periods: &[u64]| periods.iter().sum::<u64>();
+    let (days, weeks) = (&activity.daily_commits, &activity.weekly_commits);
+    let older_half = &weeks[..weeks.len() / 2];
+    let (periods, unit) = if total(older_half) > 0 || total(days) == 0 {
+        (weeks, "weeks")
+    } else {
+        (days, "days")
+    };
+    // The bars start after the name, the share and the gaps around it.
+    let label_width = name_width + "  100.0%  ".len();
+    let commits = count(total(periods), 0, "commit");
+    writeln!(
+        out,
+        "{:<label_width$}{}  {} in the last {} {unit}",
+        "Activity",
+        sparkline(periods),
+        commits.trim_end(),
+        periods.len()
+    )
+}
+
+/// Draw each count as a block as tall as its share of the largest count,
+/// in eighths of a cell, and as a dot when it is zero.
+fn sparkline(counts: &[u64]) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let max = counts.iter().copied().max().unwrap_or(0);
+    counts
+        .iter()
+        .map(|&n| match n {
+            0 => '·',
+            // Rounding up keeps a sliver for the quietest week with a commit.
+            n => LEVELS[(n as u128 * 8).div_ceil(max as u128) as usize - 1],
+        })
+        .collect()
 }
 
 /// Write `n` grouped and right-aligned to `width`, followed by `unit`, made
@@ -345,6 +410,89 @@ mod tests {
                 format!("Rust          0.0%  {sliver}   1 file         7 lines"),
             ]
         );
+    }
+
+    /// A detailed report of one Rust file, with the commits of each day
+    /// and week as its activity.
+    fn report_with_activity(daily_commits: &[u64], weekly_commits: &[u64]) -> Report {
+        let mut report = report(vec![found("Rust", 3)], true);
+        report.detail.as_mut().unwrap().activity = Some(Activity {
+            daily_commits: daily_commits.to_vec(),
+            weekly_commits: weekly_commits.to_vec(),
+        });
+        report
+    }
+
+    #[test]
+    fn text_draws_days_until_weeks_fill_half_the_line() {
+        let lines = |daily: &[u64], weekly: &[u64]| {
+            let text = text(&report_with_activity(daily, weekly));
+            text.lines().last().unwrap().to_owned()
+        };
+        assert_eq!(
+            lines(&[0, 2, 0, 1], &[0, 3]),
+            "Activity      ·█·▄  3 commits in the last 4 days"
+        );
+        // A commit older than the days reach, in the newer half of the weeks.
+        assert_eq!(
+            lines(&[0, 2, 0, 1], &[0, 0, 1, 3]),
+            "Activity      ·█·▄  3 commits in the last 4 days"
+        );
+        // The same commit in the older half.
+        assert_eq!(
+            lines(&[0, 2, 0, 1], &[0, 1, 0, 3]),
+            "Activity      ·▃·█  4 commits in the last 4 weeks"
+        );
+        // Days with nothing to draw give way to weeks, whatever those hold.
+        assert_eq!(
+            lines(&[0, 0, 0, 0], &[0, 0, 1, 0]),
+            "Activity      ··█·  1 commit in the last 4 weeks"
+        );
+        assert_eq!(
+            lines(&[0, 0, 0, 0], &[0, 0]),
+            "Activity      ··  0 commits in the last 2 weeks"
+        );
+    }
+
+    #[test]
+    fn text_draws_activity_under_the_bars() {
+        let full = "█".repeat(BAR_WIDTH);
+        assert_eq!(
+            text(&report_with_activity(&[0, 1], &[1, 8, 4, 0, 1])),
+            format!(
+                "Rust  100.0%  {full}  1 file   3 lines\n\
+                 \n\
+                 Activity      ▁█▄·▁  14 commits in the last 5 weeks\n"
+            )
+        );
+    }
+
+    #[test]
+    fn text_draws_activity_when_there_are_no_shares() {
+        let mut report = report_with_activity(&[0], &[1, 0, 0]);
+        report.languages.clear();
+        assert_eq!(
+            text(&report),
+            "No recognized source files.\n\nActivity  █··  1 commit in the last 3 weeks\n"
+        );
+    }
+
+    #[test]
+    fn json_writes_activity_only_when_known() {
+        let report = report_with_activity(&[1, 0], &[0, 2]);
+        assert_eq!(
+            json(&report)["activity"],
+            serde_json::json!({ "daily_commits": [1, 0], "weekly_commits": [0, 2] })
+        );
+    }
+
+    #[test]
+    fn sparklines_scale_to_the_busiest_week() {
+        assert_eq!(sparkline(&[]), "");
+        assert_eq!(sparkline(&[0, 0]), "··");
+        assert_eq!(sparkline(&[3]), "█");
+        assert_eq!(sparkline(&[1, 2, 3, 4, 5, 6, 7, 8]), "▁▂▃▄▅▆▇█");
+        assert_eq!(sparkline(&[1, 0, 1_000]), "▁·█");
     }
 
     #[test]

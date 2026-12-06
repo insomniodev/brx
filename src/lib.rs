@@ -4,6 +4,7 @@
 //! what the binary needs: [`run`], its [`Args`] and [`Format`], and its
 //! [`Error`].
 
+mod activity;
 mod cli;
 mod error;
 mod language;
@@ -38,7 +39,11 @@ pub fn run(args: &Args, out: &mut impl Write, warn: &mut impl Write) -> Result<(
         let _ = writeln!(warn, "brx: warning: {warning}");
     }
 
-    let report = Report::new(&scan, args.long);
+    let mut report = Report::new(&scan, args.long);
+    // Activity is a detail, so git is only asked when details are wanted.
+    if let Some(summary) = &mut report.detail {
+        summary.activity = activity::recent(&args.path);
+    }
     let written = match args.format {
         Format::Json => report::write_json(&report, out),
         Format::Text => report::write_text(&report, out),

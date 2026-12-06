@@ -12,8 +12,8 @@ pub struct Args {
     #[arg(default_value = ".")]
     pub path: PathBuf,
 
-    /// Add each language's details: its files and lines in text, and
-    /// everything known, with totals, in JSON.
+    /// Add the details: each language's files and lines, and recent git
+    /// activity, in text; everything known, with totals, in JSON.
     #[arg(short, long)]
     pub long: bool,
 
