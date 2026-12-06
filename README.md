@@ -136,8 +136,15 @@ Activity            ··············▃·····▁▅██  21 co
 ```
 
 `brx` asks the `git` program for this. The activity is left out, without a
-warning, when `git` is not installed or the directory is not in a repository
-that has commits.
+warning, when `git` is not installed, the directory is not in a repository
+that has commits, or `git` fails to read it.
+
+The counts have limits:
+
+- Only the history of the checked-out branch counts, so a shallow clone
+  shows less.
+- A squashed branch is one commit.
+- A commit dated out of order with its history can be missed.
 
 ## Try it from a checkout
 
