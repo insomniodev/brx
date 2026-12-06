@@ -30,7 +30,11 @@ fn brx_cmd(dir: &Path) -> Command {
 
 /// Run `brx` with `args` in `dir` and parse its JSON output.
 fn json(dir: &Path, args: &[&str]) -> Value {
-    let output = brx_cmd(dir).arg("--json").args(args).output().unwrap();
+    let output = brx_cmd(dir)
+        .args(["--format", "json"])
+        .args(args)
+        .output()
+        .unwrap();
     assert!(output.status.success());
     serde_json::from_slice(&output.stdout).unwrap()
 }
@@ -73,7 +77,7 @@ fn ranks_languages_by_lines() {
         ("lib/a.py", "a = 1\nb = 2\nc = 3\n"),
         ("lib/b.py", "d = 4\n"),
     ]);
-    let report = json(dir.path(), &[]);
+    let report = json(dir.path(), &["-l"]);
     assert_eq!(names(&report), ["Python", "Rust"]);
     assert_eq!(report["languages"][0]["files"], 2);
     assert_eq!(report["languages"][0]["lines"], 4);
@@ -104,7 +108,7 @@ fn counts_unrecognized_files_separately() {
         ("LICENSE", "MIT\n"),
         ("logo.png", ""),
     ]);
-    let report = json(dir.path(), &[]);
+    let report = json(dir.path(), &["-l"]);
     assert_eq!(names(&report), ["C"]);
     assert_eq!(report["unrecognized_files"], 2);
 }
@@ -118,7 +122,7 @@ fn skips_ignored_and_hidden_files() {
         (".hidden/tool.py", "pass\n"),
         (".git/hooks/pre-commit.sh", "exit 0\n"),
     ]);
-    let report = json(dir.path(), &[]);
+    let report = json(dir.path(), &["-l"]);
     assert_eq!(names(&report), ["Rust"]);
     assert_eq!(report["total"]["files"], 1);
 }
@@ -166,14 +170,39 @@ fn long_adds_files_and_lines_to_each_line() {
 }
 
 #[test]
-fn long_and_json_cannot_be_combined() {
+fn format_picks_text_or_json() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
+    let text = brx_cmd(dir.path()).output().unwrap();
+    for args in [
+        &["-f", "text"][..],
+        &["--format", "text"],
+        &["--format=text"],
+    ] {
+        let output = brx_cmd(dir.path()).args(args).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, text.stdout, "{args:?}");
+    }
+    for args in [
+        &["-f", "json"][..],
+        &["--format", "json"],
+        &["--format=json"],
+    ] {
+        let output = brx_cmd(dir.path()).args(args).output().unwrap();
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(names(&report), ["Rust"], "{args:?}");
+    }
+}
+
+#[test]
+fn rejects_an_unknown_format() {
     let dir = fixture(&[("main.rs", "fn main() {}\n")]);
     brx_cmd(dir.path())
-        .args(["--long", "--json"])
+        .args(["--format", "yaml"])
         .assert()
         .failure()
         .stdout("")
-        .stderr(contains("cannot be used with"));
+        .stderr(contains("invalid value 'yaml'"));
 }
 
 #[test]
@@ -186,7 +215,7 @@ fn says_so_when_nothing_is_recognized() {
 }
 
 #[test]
-fn json_has_the_documented_shape() {
+fn json_has_the_documented_shapes() {
     let dir = fixture(&[
         ("main.rs", "fn main() {}\n"),
         ("page.html", "<p>\n"),
@@ -195,6 +224,15 @@ fn json_has_the_documented_shape() {
     ]);
     assert_eq!(
         json(dir.path(), &[]),
+        serde_json::json!({
+            "languages": [
+                { "name": "HTML", "percent": 50.0 },
+                { "name": "Rust", "percent": 50.0 }
+            ]
+        })
+    );
+    assert_eq!(
+        json(dir.path(), &["-l"]),
         serde_json::json!({
             "languages": [
                 {
@@ -227,7 +265,7 @@ fn warns_about_an_ignore_rule_it_cannot_parse() {
         ("main.rs", "fn main() {}\n"),
         ("build/gen.py", "pass\n"),
     ]);
-    let output = brx_cmd(dir.path()).arg("--json").output().unwrap();
+    let output = brx_cmd(dir.path()).args(["-f", "json"]).output().unwrap();
     assert!(output.status.success());
 
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -253,7 +291,7 @@ fn recognizes_an_extension_in_a_name_that_is_not_utf8() {
         eprintln!("skipped: this filesystem only accepts UTF-8 names");
         return;
     }
-    let report = json(dir.path(), &[]);
+    let report = json(dir.path(), &["-l"]);
     assert_eq!(names(&report), ["Rust"]);
     assert_eq!(report["unrecognized_files"], 0);
 }
@@ -264,7 +302,7 @@ fn warns_about_an_unreadable_file_and_reports_the_rest() {
     let dir = fixture(&[("main.rs", "fn main() {}\n"), ("secret.py", "pass\n")]);
     let can_open = |path: &Path| fs::File::open(path).is_ok();
     while_unreadable(&dir.path().join("secret.py"), can_open, || {
-        let output = brx_cmd(dir.path()).arg("--json").output().unwrap();
+        let output = brx_cmd(dir.path()).args(["-f", "json"]).output().unwrap();
         assert!(output.status.success());
 
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -284,7 +322,7 @@ fn warns_about_an_unreadable_subdirectory_and_reports_the_rest() {
     let dir = fixture(&[("main.rs", "fn main() {}\n"), ("locked/a.py", "pass\n")]);
     let can_list = |path: &Path| fs::read_dir(path).is_ok();
     while_unreadable(&dir.path().join("locked"), can_list, || {
-        let output = brx_cmd(dir.path()).arg("--json").output().unwrap();
+        let output = brx_cmd(dir.path()).args(["-f", "json"]).output().unwrap();
         assert!(output.status.success());
 
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -302,7 +340,7 @@ fn fails_on_an_unreadable_directory() {
     let can_list = |path: &Path| fs::read_dir(path).is_ok();
     while_unreadable(&dir.path().join("locked"), can_list, || {
         brx_cmd(dir.path())
-            .args(["--json", "locked"])
+            .args(["-f", "json", "locked"])
             .assert()
             .failure()
             .stdout("")

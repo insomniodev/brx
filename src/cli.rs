@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 /// Print the programming language breakdown of a directory.
 #[derive(Debug, Parser)]
@@ -12,11 +12,21 @@ pub struct Args {
     #[arg(default_value = ".")]
     pub path: PathBuf,
 
-    /// Also print files and lines per language.
-    #[arg(short, long, conflicts_with = "json")]
+    /// Add each language's details: its files and lines in text, and
+    /// everything known, with totals, in JSON.
+    #[arg(short, long)]
     pub long: bool,
 
-    /// Print files, lines, bytes and share per language as JSON.
-    #[arg(long)]
-    pub json: bool,
+    /// How to print the breakdown.
+    #[arg(short, long, value_enum, default_value_t = Format::Text)]
+    pub format: Format,
+}
+
+/// The ways the breakdown can be printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    /// Each language's share, with a bar, one per line.
+    Text,
+    /// Each language's name and share as JSON, with every detail under `-l`.
+    Json,
 }

@@ -1,7 +1,8 @@
 //! `brx`: print the programming language breakdown of a directory.
 //!
 //! The crate exists to back the `brx` binary, so its public surface is only
-//! what the binary needs: [`run`], its [`Args`] and its [`Error`].
+//! what the binary needs: [`run`], its [`Args`] and [`Format`], and its
+//! [`Error`].
 
 mod cli;
 mod error;
@@ -12,7 +13,7 @@ mod scan;
 use std::fs;
 use std::io::Write;
 
-pub use crate::cli::Args;
+pub use crate::cli::{Args, Format};
 pub use crate::error::Error;
 use crate::report::Report;
 
@@ -37,13 +38,10 @@ pub fn run(args: &Args, out: &mut impl Write, warn: &mut impl Write) -> Result<(
         let _ = writeln!(warn, "brx: warning: {warning}");
     }
 
-    let report = Report::new(&scan);
-    let written = if args.json {
-        report::write_json(&report, out)
-    } else if args.long {
-        report::write_long(&report, out)
-    } else {
-        report::write_list(&report, out)
+    let report = Report::new(&scan, args.long);
+    let written = match args.format {
+        Format::Json => report::write_json(&report, out),
+        Format::Text => report::write_text(&report, out),
     };
     written.and_then(|()| out.flush()).map_err(Error::Output)
 }
@@ -83,7 +81,7 @@ mod tests {
         Args {
             path: path.to_path_buf(),
             long: false,
-            json: false,
+            format: Format::Text,
         }
     }
 

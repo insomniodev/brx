@@ -13,15 +13,15 @@ Each module owns one concern, and data flows one way through them:
   Nothing else lives here.
 - `src/lib.rs` has `run`, which wires the modules together. It writes only to
   the `out` and `warn` writers it is given, never to stdout/stderr directly.
-  The modules are private: the public API is `run`, `Args` and `Error`.
-- `src/cli.rs` defines the clap `Args`.
+  The modules are private: the public API is `run`, `Args`, `Format` and
+  `Error`.
+- `src/cli.rs` defines the clap `Args` and the output `Format`.
 - `src/language.rs` holds the `LANGUAGES` table and detection
   (`from_path`, `from_shebang`).
 - `src/scan.rs` walks the tree in parallel and returns raw `Scan` totals.
   It neither filters by kind nor ranks languages: that is reporting.
 - `src/report.rs` turns a `Scan` into a ranked `Report` and renders it
-  (`write_list`, `write_long`, `write_json`). All wording of the breakdown
-  lives here.
+  (`write_text`, `write_json`). All wording of the breakdown lives here.
 - `src/error.rs` is the single `Error` enum for failures that stop a run.
   Its `Display` leaves the cause to `source`; `main` prints both.
   A problem that only leaves something out of the totals (an unreadable file
@@ -36,6 +36,12 @@ Each module owns one concern, and data flows one way through them:
   reject unsorted names and any extension, file name or interpreter claimed
   twice.
 - Renderers take `&Report` and `&mut impl Write` and return `io::Result`.
+  They print what the report holds and take no options of their own.
+- A report holds each language's name and share; everything else is detail,
+  kept only with `-l`. A new field goes in `RowDetail` (per language) or
+  `Summary` (whole scan), which JSON then writes on its own. Text shows a
+  chosen few details, so a new one appears there only if `write_text`
+  learns it. A field goes in `Row` itself only if it is part of the ranking.
 - Doc comments say what an item is for, in one sentence. Every type and
   function outside tests has one, and so does every `pub` field and variant.
   Trait implementations and `main` rely on the docs of their trait and crate.

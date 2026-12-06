@@ -43,10 +43,11 @@ cargo install --path .
 ## Usage
 
 ```
-brx [-l | --json] [PATH]
+brx [-l] [-f text|json] [PATH]
 ```
 
-`-l`, or `--long`, adds each language's files and lines to its line:
+By default `brx` prints each language's share. `-l`, or `--long`, adds the
+details: in text, each language's files and lines after its bar.
 
 ```
 $ brx -l
@@ -56,28 +57,47 @@ CSS           6.5%  █▌                         3 files    130 lines
 Shell         1.0%  ▎                          1 file      20 lines
 ```
 
-`--json` prints files, lines, bytes and share per language, with totals and
-the count of unrecognized files:
+`-f json`, or `--format json`, prints the same breakdown as JSON:
 
 ```
-$ brx --json
+$ brx -f json
 {
   "languages": [
     {
       "name": "Rust",
-      "kind": "programming",
-      "files": 1,
-      "lines": 3,
-      "bytes": 30,
       "percent": 75.0
     },
     {
       "name": "CSS",
+      "percent": 25.0
+    }
+  ]
+}
+```
+
+With `-l`, JSON holds every detail `brx` has: each language's kind, files,
+lines and bytes, the totals, and the count of unrecognized files. Fields
+added in later versions appear here too.
+
+```
+$ brx -f json -l
+{
+  "languages": [
+    {
+      "name": "Rust",
+      "percent": 75.0,
+      "kind": "programming",
+      "files": 1,
+      "lines": 3,
+      "bytes": 30
+    },
+    {
+      "name": "CSS",
+      "percent": 25.0,
       "kind": "markup",
       "files": 1,
       "lines": 1,
-      "bytes": 5,
-      "percent": 25.0
+      "bytes": 5
     }
   ],
   "total": {
@@ -97,7 +117,7 @@ counted and the exit status stays 0. `brx` fails, with exit status 1, when
 ## Try it from a checkout
 
 ```
-cargo run --locked -- --json src
+cargo run --locked -- -f json -l src
 cargo test --locked
 ```
 
