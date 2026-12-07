@@ -1,0 +1,470 @@
+//! Turning scans into ranked breakdowns, and printing them.
+
+mod json;
+mod text;
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+pub use self::json::{write_json, write_workspace_json};
+pub use self::text::{write_text, write_workspace_text};
+use crate::cli::Unit;
+use crate::git::Activity;
+use crate::language::{Kind, Language};
+use crate::scan::{Count, Scan, Skipped, Stats, Warning};
+
+/// Which counted files a report covers, and what it measures them in.
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    /// What shares are shares of.
+    pub unit: Unit,
+    /// The only languages to cover, whatever their kind, when there are any.
+    pub languages: Vec<&'static Language>,
+    /// Cover data and prose too, not only code.
+    pub all_languages: bool,
+}
+
+impl Selection {
+    /// Whether the report covers the files of `count`.
+    fn covers(&self, count: &Count) -> bool {
+        if self.languages.is_empty() {
+            count.code || self.all_languages
+        } else {
+            self.languages.iter().any(|l| l.name == count.language.name)
+        }
+    }
+
+    /// The part of `stats` the unit measures.
+    fn measure(&self, stats: &Stats) -> u64 {
+        match self.unit {
+            Unit::Lines => stats.lines,
+            Unit::Bytes => stats.bytes,
+            Unit::Files => stats.files,
+        }
+    }
+
+    /// The covered counts of `counts`.
+    fn covered<'c>(&self, counts: &'c [Count]) -> impl Iterator<Item = &'c Count> {
+        counts.iter().filter(|count| self.covers(count))
+    }
+
+    /// Order largest first by the unit, ties in name order.
+    fn rank<T>(&self, items: &mut [T], key: impl Fn(&T) -> (&Stats, &str)) {
+        items.sort_by(|a, b| {
+            let ((a_stats, a_name), (b_stats, b_name)) = (key(a), key(b));
+            self.measure(b_stats)
+                .cmp(&self.measure(a_stats))
+                .then_with(|| a_name.cmp(b_name))
+        });
+    }
+}
+
+/// One language's line in a breakdown.
+#[derive(Debug, Serialize)]
+pub struct Row {
+    /// The language's display name.
+    pub name: &'static str,
+    /// Share of the breakdown's total, in its unit, from 0 to 100.
+    pub percent: f64,
+    /// The rest of what is known about the language, present in a detailed
+    /// report and written after `percent`.
+    #[serde(flatten)]
+    pub detail: Option<RowDetail>,
+}
+
+/// What a detailed report adds to each language's row.
+#[derive(Debug, Serialize)]
+pub struct RowDetail {
+    /// The language's category.
+    pub kind: Kind,
+    /// The language's totals, written as `files`, `lines` and `bytes`.
+    #[serde(flatten)]
+    pub stats: Stats,
+}
+
+/// One directory's line in a breakdown by directory.
+#[derive(Debug, Serialize)]
+pub struct GroupRow {
+    /// The directory below the root, `/`-separated, or `.` for the root's
+    /// own files.
+    pub path: String,
+    /// Share of the breakdown's total, in its unit, from 0 to 100.
+    pub percent: f64,
+    /// The rest of what is known about the directory, present in a detailed
+    /// report and written after `percent`.
+    #[serde(flatten)]
+    pub detail: Option<GroupDetail>,
+}
+
+/// What a detailed report adds to each directory's row.
+#[derive(Debug, Serialize)]
+pub struct GroupDetail {
+    /// The directory's totals, written as `files`, `lines` and `bytes`.
+    #[serde(flatten)]
+    pub stats: Stats,
+    /// The directory's own breakdown by language.
+    pub languages: Vec<Row>,
+}
+
+/// What a breakdown is broken down by.
+#[derive(Debug)]
+pub enum Breakdown {
+    /// Language, largest first.
+    Languages(Vec<Row>),
+    /// Directory, largest first.
+    Directories {
+        /// How many levels below the root a directory reaches.
+        depth: usize,
+        /// The directories.
+        rows: Vec<GroupRow>,
+    },
+}
+
+/// The ranked breakdown of one scan.
+#[derive(Debug)]
+pub struct Report {
+    /// What shares are shares of.
+    pub unit: Unit,
+    /// The ranked rows.
+    pub breakdown: Breakdown,
+    /// What is known about the scan as a whole, in a detailed report.
+    pub detail: Option<Summary>,
+}
+
+/// What a detailed report adds about the scan as a whole.
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    /// Totals across the report's rows.
+    pub total: Stats,
+    /// Files that matched no known language.
+    pub unrecognized_files: u64,
+    /// Files left out whatever their language.
+    #[serde(rename = "skipped_files")]
+    pub skipped: Skipped,
+    /// Recent work on the directory, which `run` adds when git can tell,
+    /// the scan not knowing it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
+    /// Problems that left something out, in the scan's order.
+    pub warnings: Vec<Warning>,
+}
+
+impl Report {
+    /// Rank the languages `selection` covers in `scan`. With `detailed`,
+    /// keep everything else known about them, and about the scan, alongside.
+    pub fn languages(scan: &Scan, selection: &Selection, detailed: bool) -> Report {
+        let (rows, total) = rank_languages(selection.covered(&scan.counts), selection, detailed);
+        Report {
+            unit: selection.unit,
+            breakdown: Breakdown::Languages(rows),
+            detail: detailed.then(|| Summary::new(scan, total)),
+        }
+    }
+
+    /// Rank the directory groups of `scan`, made `depth` levels deep, by the
+    /// files `selection` covers in them. With `detailed`, keep each one's
+    /// totals and languages, and what is known about the scan, alongside.
+    pub fn directories(scan: &Scan, selection: &Selection, depth: usize, detailed: bool) -> Report {
+        let mut groups: BTreeMap<&str, Vec<&Count>> = BTreeMap::new();
+        for count in selection.covered(&scan.counts) {
+            groups.entry(&count.group).or_default().push(count);
+        }
+        let mut groups: Vec<_> = groups
+            .into_iter()
+            .map(|(path, counts)| (path, sum(counts.iter().map(|c| &c.stats)), counts))
+            .collect();
+        selection.rank(&mut groups, |(path, stats, _)| (stats, path));
+        let total = sum(groups.iter().map(|(_, stats, _)| stats));
+
+        let rows = groups
+            .into_iter()
+            .map(|(path, stats, counts)| GroupRow {
+                path: path.to_owned(),
+                percent: percent(selection.measure(&stats), selection.measure(&total)),
+                detail: detailed.then(|| GroupDetail {
+                    stats,
+                    languages: rank_languages(counts.into_iter(), selection, true).0,
+                }),
+            })
+            .collect();
+        Report {
+            unit: selection.unit,
+            breakdown: Breakdown::Directories { depth, rows },
+            detail: detailed.then(|| Summary::new(scan, total)),
+        }
+    }
+}
+
+impl Summary {
+    /// The summary of `scan`, whose covered files add up to `total`.
+    fn new(scan: &Scan, total: Stats) -> Summary {
+        Summary {
+            total,
+            unrecognized_files: scan.unrecognized,
+            skipped: scan.skipped,
+            activity: None,
+            warnings: scan.warnings.clone(),
+        }
+    }
+}
+
+/// Rank the languages of `counts`, merging each one's groups, as rows with
+/// shares of their total, which is returned too.
+fn rank_languages<'c>(
+    counts: impl Iterator<Item = &'c Count>,
+    selection: &Selection,
+    detailed: bool,
+) -> (Vec<Row>, Stats) {
+    let mut languages: BTreeMap<&str, (&'static Language, Stats)> = BTreeMap::new();
+    for count in counts {
+        let (_, stats) = languages
+            .entry(count.language.name)
+            .or_insert((count.language, Stats::default()));
+        stats.add(count.stats);
+    }
+    let mut languages: Vec<_> = languages.into_values().collect();
+    selection.rank(&mut languages, |(language, stats)| (stats, language.name));
+    let total = sum(languages.iter().map(|(_, stats)| stats));
+    let rows = languages
+        .into_iter()
+        .map(|(language, stats)| Row {
+            name: language.name,
+            percent: percent(selection.measure(&stats), selection.measure(&total)),
+            detail: detailed.then_some(RowDetail {
+                kind: language.kind,
+                stats,
+            }),
+        })
+        .collect();
+    (rows, total)
+}
+
+/// Add up `stats`.
+fn sum<'s>(stats: impl Iterator<Item = &'s Stats>) -> Stats {
+    let mut total = Stats::default();
+    for stats in stats {
+        total.add(*stats);
+    }
+    total
+}
+
+/// `part` as a percentage of `whole`, or 0 when `whole` is 0.
+fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
+/// One repository's line in a workspace overview.
+#[derive(Debug, Serialize)]
+pub struct RepositoryRow {
+    /// The repository's directory name in the workspace.
+    pub path: String,
+    /// The language with the largest share, if anything was counted.
+    pub language: Option<&'static str>,
+    /// The repository's total in the overview's unit.
+    pub total: u64,
+    /// The day of the latest commit, as `YYYY-MM-DD` in UTC, if git knows one.
+    pub last_commit: Option<String>,
+    /// The rest of what is known about the repository, present in a
+    /// detailed overview and written after `last_commit`.
+    #[serde(flatten)]
+    pub detail: Option<GroupDetail>,
+}
+
+impl RepositoryRow {
+    /// The row for the repository `path`, given its `scan` and the day of
+    /// its `last_commit`.
+    pub fn new(
+        path: String,
+        scan: &Scan,
+        last_commit: Option<String>,
+        selection: &Selection,
+        detailed: bool,
+    ) -> RepositoryRow {
+        let (languages, stats) = rank_languages(selection.covered(&scan.counts), selection, true);
+        RepositoryRow {
+            path,
+            language: languages.first().map(|row| row.name),
+            total: selection.measure(&stats),
+            last_commit,
+            detail: detailed.then_some(GroupDetail { stats, languages }),
+        }
+    }
+}
+
+/// An overview of the repositories in a workspace.
+#[derive(Debug)]
+pub struct Workspace {
+    /// What the totals are totals of.
+    pub unit: Unit,
+    /// The repositories, sorted by path.
+    pub repositories: Vec<RepositoryRow>,
+    /// Problems that left something out, sorted, in a detailed overview.
+    pub warnings: Option<Vec<Warning>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::language;
+
+    /// A count of `files` files of `lines` lines, ten bytes each, in `group`.
+    fn count(group: &str, name: &str, files: u64, lines: u64) -> Count {
+        let language = language::named(name).unwrap();
+        Count {
+            group: group.to_owned(),
+            language,
+            code: language.kind.is_code(),
+            stats: Stats {
+                files,
+                lines,
+                bytes: lines * 10,
+            },
+        }
+    }
+
+    fn scan(counts: Vec<Count>) -> Scan {
+        Scan {
+            counts,
+            unrecognized: 2,
+            ..Scan::default()
+        }
+    }
+
+    fn by(unit: Unit) -> Selection {
+        Selection {
+            unit,
+            ..Selection::default()
+        }
+    }
+
+    fn names(report: &Report) -> Vec<String> {
+        match &report.breakdown {
+            Breakdown::Languages(rows) => rows.iter().map(|row| row.name.to_owned()).collect(),
+            Breakdown::Directories { rows, .. } => rows.iter().map(|r| r.path.clone()).collect(),
+        }
+    }
+
+    fn shares(report: &Report) -> Vec<f64> {
+        match &report.breakdown {
+            Breakdown::Languages(rows) => rows.iter().map(|row| row.percent).collect(),
+            Breakdown::Directories { rows, .. } => rows.iter().map(|row| row.percent).collect(),
+        }
+    }
+
+    #[test]
+    fn ranks_by_the_unit_then_by_name() {
+        let counts = vec![
+            count(".", "Rust", 1, 3),
+            count(".", "Python", 1, 5),
+            count(".", "Go", 3, 3),
+            count(".", "C", 1, 3),
+        ];
+        let scan = scan(counts);
+        let ranked = |unit| names(&Report::languages(&scan, &by(unit), false));
+        assert_eq!(ranked(Unit::Lines), ["Python", "C", "Go", "Rust"]);
+        assert_eq!(ranked(Unit::Files), ["Go", "C", "Python", "Rust"]);
+    }
+
+    #[test]
+    fn merges_a_language_across_groups() {
+        let scan = scan(vec![count("a", "Rust", 1, 1), count("b", "Rust", 1, 3)]);
+        let report = Report::languages(&scan, &by(Unit::Lines), true);
+        let Breakdown::Languages(rows) = &report.breakdown else {
+            panic!("{report:?}");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].detail.as_ref().unwrap().stats.lines, 4);
+    }
+
+    #[test]
+    fn shares_and_totals_cover_the_selection_only() {
+        let scan = scan(vec![
+            count(".", "Rust", 1, 3),
+            count(".", "HTML", 1, 1),
+            count(".", "Markdown", 1, 50),
+            count(".", "JSON", 1, 50),
+        ]);
+        let report = Report::languages(&scan, &by(Unit::Lines), true);
+        assert_eq!(names(&report), ["Rust", "HTML"]);
+        assert_eq!(shares(&report), [75.0, 25.0]);
+        let summary = report.detail.unwrap();
+        let total = summary.total;
+        assert_eq!((total.files, total.lines, total.bytes), (2, 4, 40));
+        assert_eq!(summary.unrecognized_files, 2);
+
+        let all = Selection {
+            all_languages: true,
+            ..Selection::default()
+        };
+        let report = Report::languages(&scan, &all, false);
+        assert_eq!(names(&report), ["JSON", "Markdown", "Rust", "HTML"]);
+
+        let only = Selection {
+            languages: vec![language::named("JSON").unwrap()],
+            ..Selection::default()
+        };
+        assert_eq!(names(&Report::languages(&scan, &only, false)), ["JSON"]);
+    }
+
+    #[test]
+    fn a_detectable_override_decides_over_the_kind() {
+        let mut markdown = count(".", "Markdown", 1, 1);
+        markdown.code = true;
+        let mut rust = count(".", "Rust", 1, 1);
+        rust.code = false;
+        let report = Report::languages(&scan(vec![markdown, rust]), &by(Unit::Lines), false);
+        assert_eq!(names(&report), ["Markdown"]);
+    }
+
+    #[test]
+    fn detail_is_kept_only_when_asked_for() {
+        let scan = scan(vec![count(".", "Rust", 1, 3)]);
+        let plain = Report::languages(&scan, &by(Unit::Lines), false);
+        assert!(plain.detail.is_none());
+        let detailed = Report::languages(&scan, &by(Unit::Lines), true);
+        assert!(detailed.detail.is_some());
+    }
+
+    #[test]
+    fn directories_rank_their_groups_and_add_up_to_the_languages() {
+        let scan = scan(vec![
+            count(".", "Rust", 1, 1),
+            count("a", "Rust", 1, 1),
+            count("b", "Python", 2, 1),
+            count("b", "Markdown", 1, 9),
+            count("c", "Rust", 1, 2),
+        ]);
+        for unit in [Unit::Lines, Unit::Bytes, Unit::Files] {
+            let report = Report::directories(&scan, &by(unit), 1, true);
+            let languages = Report::languages(&scan, &by(unit), true);
+            let total = |report: &Report| report.detail.as_ref().unwrap().total;
+            assert_eq!(total(&report), total(&languages), "{unit:?}");
+        }
+        let report = Report::directories(&scan, &by(Unit::Lines), 1, true);
+        // A tie between ".", "a" and "b" goes in name order.
+        assert_eq!(names(&report), ["c", ".", "a", "b"]);
+        assert_eq!(shares(&report), [40.0, 20.0, 20.0, 20.0]);
+        let report = Report::directories(&scan, &by(Unit::Files), 1, false);
+        assert_eq!(names(&report), ["b", ".", "a", "c"]);
+    }
+
+    #[test]
+    fn a_repository_row_leads_with_its_largest_language() {
+        let scan = scan(vec![count(".", "Rust", 1, 1), count(".", "Python", 1, 3)]);
+        let row = RepositoryRow::new("a".into(), &scan, None, &by(Unit::Lines), false);
+        assert_eq!((row.language, row.total), (Some("Python"), 4));
+        let empty = RepositoryRow::new("b".into(), &Scan::default(), None, &by(Unit::Lines), false);
+        assert_eq!((empty.language, empty.total), (None, 0));
+    }
+
+    #[test]
+    fn percent_of_nothing_is_zero() {
+        assert_eq!(percent(0, 0), 0.0);
+        assert_eq!(percent(1, 4), 25.0);
+    }
+}

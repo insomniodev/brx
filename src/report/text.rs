@@ -1,113 +1,13 @@
-//! Turning a scan into a ranked breakdown and printing it.
+//! Printing reports for a terminal.
 
 use std::io::{self, Write};
 
-use serde::Serialize;
+use unicode_width::UnicodeWidthStr;
 
-use crate::activity::Activity;
-use crate::language::Kind;
-use crate::scan::{Scan, Stats};
-
-/// One language's line in the breakdown.
-#[derive(Debug, Serialize)]
-pub struct Row {
-    /// The language's display name.
-    pub name: &'static str,
-    /// Share of the total lines, from 0 to 100.
-    pub percent: f64,
-    /// The rest of what is known about the language, present in a detailed
-    /// report and written after `percent`.
-    #[serde(flatten)]
-    pub detail: Option<RowDetail>,
-}
-
-/// What a detailed report adds to each language's row.
-#[derive(Debug, Serialize)]
-pub struct RowDetail {
-    /// The language's category.
-    pub kind: Kind,
-    /// The language's totals, written as `files`, `lines` and `bytes`.
-    #[serde(flatten)]
-    pub stats: Stats,
-}
-
-/// The ranked breakdown of a scan.
-#[derive(Debug, Serialize)]
-pub struct Report {
-    /// Code languages, largest first.
-    pub languages: Vec<Row>,
-    /// What is known about the scan as a whole, present in a detailed report
-    /// and written after `languages`.
-    #[serde(flatten)]
-    pub detail: Option<Summary>,
-}
-
-/// What a detailed report adds about the scan as a whole.
-#[derive(Debug, Serialize)]
-pub struct Summary {
-    /// Totals across the report's languages.
-    pub total: Stats,
-    /// Files that matched no known language.
-    pub unrecognized_files: u64,
-    /// Recent work on the directory, which `run` adds when git can tell,
-    /// the scan not knowing it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub activity: Option<Activity>,
-}
-
-impl Report {
-    /// Rank the code languages in `scan` by lines, largest first, with ties
-    /// in name order. With `detailed`, keep everything else known about
-    /// them, and about the scan, alongside.
-    pub fn new(scan: &Scan, detailed: bool) -> Report {
-        let mut included: Vec<_> = scan
-            .languages
-            .iter()
-            .filter(|(language, _)| language.kind.is_code())
-            .collect();
-        included.sort_by(|(a, a_stats), (b, b_stats)| {
-            b_stats
-                .lines
-                .cmp(&a_stats.lines)
-                .then_with(|| a.name.cmp(b.name))
-        });
-
-        let mut total = Stats::default();
-        for (_, stats) in &included {
-            total.add(*stats);
-        }
-
-        let languages = included
-            .into_iter()
-            .map(|(language, stats)| Row {
-                name: language.name,
-                percent: percent(stats.lines, total.lines),
-                detail: detailed.then_some(RowDetail {
-                    kind: language.kind,
-                    stats: *stats,
-                }),
-            })
-            .collect();
-
-        Report {
-            languages,
-            detail: detailed.then_some(Summary {
-                total,
-                unrecognized_files: scan.unrecognized,
-                activity: None,
-            }),
-        }
-    }
-}
-
-/// `part` as a percentage of `whole`, or 0 when `whole` is 0.
-fn percent(part: u64, whole: u64) -> f64 {
-    if whole == 0 {
-        0.0
-    } else {
-        part as f64 * 100.0 / whole as f64
-    }
-}
+use super::{Breakdown, Report, Workspace};
+use crate::cli::Unit;
+use crate::git::Activity;
+use crate::scan::Stats;
 
 /// Width, in characters, of the bar drawn for a 100% share.
 const BAR_WIDTH: usize = 24;
@@ -118,21 +18,72 @@ const MIN_BAR_WIDTH: usize = 8;
 /// Width of what a share line holds between the name and the bar.
 const SHARE_WIDTH: usize = "  100.0%  ".len();
 
-/// Print the report for a terminal: each language's share, then the recent
-/// activity when the report holds it, leaving out what does not fit in
-/// lines of `width` characters when that is known.
+/// One line of a breakdown, whatever it is broken down by.
+struct Share<'r> {
+    /// The language's name or the directory's path.
+    label: &'r str,
+    /// Share of the breakdown's total, from 0 to 100.
+    percent: f64,
+    /// The row's totals, in a detailed report.
+    stats: Option<Stats>,
+}
+
+/// The lines of `report`'s breakdown, largest first.
+fn shares(report: &Report) -> Vec<Share<'_>> {
+    match &report.breakdown {
+        Breakdown::Languages(rows) => rows
+            .iter()
+            .map(|row| Share {
+                label: row.name,
+                percent: row.percent,
+                stats: row.detail.as_ref().map(|d| d.stats),
+            })
+            .collect(),
+        Breakdown::Directories { rows, .. } => rows
+            .iter()
+            .map(|row| Share {
+                label: &row.path,
+                percent: row.percent,
+                stats: row.detail.as_ref().map(|d| d.stats),
+            })
+            .collect(),
+    }
+}
+
+/// The singular word for one of `unit`, as counts write it.
+fn unit_word(unit: Unit) -> &'static str {
+    match unit {
+        Unit::Lines => "line",
+        Unit::Bytes => "byte",
+        Unit::Files => "file",
+    }
+}
+
+/// Print the report for a terminal: each share, then the recent activity
+/// when the report holds it, leaving out what does not fit in lines of
+/// `width` characters when that is known.
 pub fn write_text(report: &Report, width: Option<usize>, out: &mut impl Write) -> io::Result<()> {
     let width = width.unwrap_or(usize::MAX);
-    let name_width = name_width(report);
+    let shares = shares(report);
+    let name_width = name_width(&shares);
     let bar_width = width
         .saturating_sub(name_width + SHARE_WIDTH)
         .clamp(MIN_BAR_WIDTH, BAR_WIDTH);
+    // Each row's files, then its bytes when those are measured, else lines.
+    let measured = |stats: &Stats| match report.unit {
+        Unit::Bytes => stats.bytes,
+        Unit::Lines | Unit::Files => stats.lines,
+    };
+    let second = match report.unit {
+        Unit::Bytes => Unit::Bytes,
+        Unit::Lines | Unit::Files => Unit::Lines,
+    };
     // The counts go first, so that the bars only shrink once they are gone.
-    let counts = count_widths(report).filter(|&(files, lines)| {
-        let counts = "  ".len() + count_width(files) + "  ".len() + count_width(lines);
+    let counts = count_widths(&shares, measured).filter(|&(files, other)| {
+        let counts = "  ".len() + count_width(files) + "  ".len() + count_width(other);
         name_width + SHARE_WIDTH + BAR_WIDTH + counts <= width
     });
-    write_shares(report, bar_width, counts, out)?;
+    write_shares(&shares, bar_width, counts, measured, second, out)?;
     let activity = report.detail.as_ref().and_then(|d| d.activity.as_ref());
     if let Some(activity) = activity {
         writeln!(out)?;
@@ -142,29 +93,22 @@ pub fn write_text(report: &Report, width: Option<usize>, out: &mut impl Write) -
     Ok(())
 }
 
-/// Width, in characters, of the longest language name in the report.
-fn name_width(report: &Report) -> usize {
-    let names = report.languages.iter();
-    names.map(|row| row.name.chars().count()).max().unwrap_or(0)
+/// Width, in terminal columns, of the widest label.
+fn name_width(shares: &[Share]) -> usize {
+    let labels = shares.iter().map(|share| share.label.width());
+    labels.max().unwrap_or(0)
 }
 
-/// Widths of the widest file and line counts, as numbers, in a detailed
-/// report.
-fn count_widths(report: &Report) -> Option<(usize, usize)> {
-    let details = || {
-        report
-            .languages
-            .iter()
-            .filter_map(|row| row.detail.as_ref())
+/// Widths of the widest file count and `measured` count, as numbers, when
+/// the shares hold their totals.
+fn count_widths(shares: &[Share], measured: impl Fn(&Stats) -> u64) -> Option<(usize, usize)> {
+    let stats = || shares.iter().filter_map(|share| share.stats.as_ref());
+    let widest = |stat: &dyn Fn(&Stats) -> u64| {
+        let widths = stats().map(|stats| grouped(stat(stats)).len());
+        widths.max().unwrap_or(0)
     };
-    let widest = |stat: fn(&Stats) -> u64| {
-        details()
-            .map(|d| grouped(stat(&d.stats)).len())
-            .max()
-            .unwrap_or(0)
-    };
-    details().next()?;
-    Some((widest(|stats| stats.files), widest(|stats| stats.lines)))
+    stats().next()?;
+    Some((widest(&|stats| stats.files), widest(&measured)))
 }
 
 /// Width of a count written by `count` with a number `width` wide.
@@ -172,36 +116,38 @@ fn count_width(width: usize) -> usize {
     width + " lines".len()
 }
 
-/// Print each language's share, one per line, largest first, with a bar
-/// `bar_width` wide for a 100% share and, given `counts`, the widths of its
-/// files and lines, those after the bar, or say why there are no shares to
-/// print.
+/// Print each share, one per line, largest first, with a bar `bar_width`
+/// wide for a 100% share and, given `counts`, the widths of its files and
+/// its `measured` count in `second`, those after the bar, or say why there
+/// are no shares to print.
 fn write_shares(
-    report: &Report,
+    shares: &[Share],
     bar_width: usize,
     counts: Option<(usize, usize)>,
+    measured: impl Fn(&Stats) -> u64,
+    second: Unit,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    if report.languages.is_empty() {
+    if shares.is_empty() {
         return writeln!(out, "No recognized source files.");
     }
     // Any line counted gives some language a share above zero.
-    if report.languages.iter().all(|row| row.percent == 0.0) {
+    if shares.iter().all(|share| share.percent == 0.0) {
         return writeln!(out, "Every recognized source file is empty.");
     }
-    let name_width = name_width(report);
-    for row in &report.languages {
+    let name_width = name_width(shares);
+    for share in shares {
         let mut line = format!(
-            "{:<name_width$}  {:>5.1}%  {:<bar_width$}",
-            row.name,
-            row.percent,
-            bar(row.percent, bar_width)
+            "{}  {:>5.1}%  {:<bar_width$}",
+            pad(share.label, name_width),
+            share.percent,
+            bar(share.percent, bar_width)
         );
-        if let (Some(detail), Some((files_width, lines_width))) = (&row.detail, counts) {
+        if let (Some(stats), Some((files_width, other_width))) = (&share.stats, counts) {
             line += &format!(
                 "  {}  {}",
-                count(detail.stats.files, files_width, "file"),
-                count(detail.stats.lines, lines_width, "line")
+                count(stats.files, files_width, "file"),
+                count(measured(stats), other_width, unit_word(second))
             );
         }
         writeln!(out, "{}", line.trim_end())?;
@@ -240,6 +186,58 @@ fn write_activity(
         line += &commits;
     }
     writeln!(out, "{line}")
+}
+
+/// Print the workspace overview for a terminal: each repository's path,
+/// leading language, total and day of last commit, in aligned columns,
+/// leaving out the days when a line would not fit in `width` characters.
+pub fn write_workspace_text(
+    workspace: &Workspace,
+    width: Option<usize>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let rows = &workspace.repositories;
+    if rows.is_empty() {
+        return writeln!(out, "No repositories found.");
+    }
+    let widest = |text: &dyn Fn(usize) -> String| {
+        let widths = (0..rows.len()).map(|i| text(i).width());
+        widths.max().unwrap_or(0)
+    };
+    let path_width = widest(&|i| rows[i].path.clone());
+    let language_width = widest(&|i| rows[i].language.unwrap_or("").to_owned());
+    let total_width = widest(&|i| grouped(rows[i].total));
+    let unit = unit_word(workspace.unit);
+    let lines: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let line = format!(
+                "{}  {}  {}",
+                pad(&row.path, path_width),
+                pad(row.language.unwrap_or(""), language_width),
+                count(row.total, total_width, unit),
+            );
+            (line, row.last_commit.as_deref().unwrap_or(""))
+        })
+        .collect();
+    let dates_fit = width.is_none_or(|width| {
+        let widths = lines.iter().map(|(line, day)| line.width() + 2 + day.len());
+        widths.max().unwrap_or(0) <= width
+    });
+    for (line, day) in lines {
+        let line = if dates_fit {
+            format!("{line}  {day}")
+        } else {
+            line
+        };
+        writeln!(out, "{}", line.trim_end())?;
+    }
+    Ok(())
+}
+
+/// `text` followed by spaces to fill `width` terminal columns.
+fn pad(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
 }
 
 /// Draw each count as a block as tall as its share of the largest count,
@@ -298,37 +296,37 @@ fn bar(percent: f64, width: usize) -> String {
     bar
 }
 
-/// Print the report as pretty JSON.
-pub fn write_json(report: &Report, out: &mut impl Write) -> io::Result<()> {
-    serde_json::to_writer_pretty(&mut *out, report)?;
-    writeln!(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::language::{LANGUAGES, Language};
+    use crate::language;
+    use crate::report::{RepositoryRow, Selection};
+    use crate::scan::{Count, Scan};
 
-    /// A scan result for `name` with one file of `lines` lines.
-    fn found(name: &str, lines: u64) -> (&'static Language, Stats) {
-        let language = LANGUAGES.iter().find(|l| l.name == name).unwrap();
-        let stats = Stats {
-            files: 1,
-            lines,
-            bytes: lines * 10,
-        };
-        (language, stats)
+    /// A count for `name` in `group` with one file of `lines` lines.
+    fn found(group: &str, name: &str, lines: u64) -> Count {
+        let language = language::named(name).unwrap();
+        Count {
+            group: group.to_owned(),
+            language,
+            code: language.kind.is_code(),
+            stats: Stats {
+                files: 1,
+                lines,
+                bytes: lines * 10,
+            },
+        }
     }
 
-    fn report(languages: Vec<(&'static Language, Stats)>, detailed: bool) -> Report {
-        Report::new(
-            &Scan {
-                languages,
-                unrecognized: 2,
-                warnings: Vec::new(),
-            },
-            detailed,
-        )
+    fn scan(counts: Vec<Count>) -> Scan {
+        Scan {
+            counts,
+            ..Scan::default()
+        }
+    }
+
+    fn report(counts: Vec<Count>, detailed: bool) -> Report {
+        Report::languages(&scan(counts), &Selection::default(), detailed)
     }
 
     fn text(report: &Report) -> String {
@@ -342,100 +340,9 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    fn json(report: &Report) -> serde_json::Value {
-        let mut out = Vec::new();
-        write_json(report, &mut out).unwrap();
-        serde_json::from_slice(&out).unwrap()
-    }
-
-    #[test]
-    fn ranks_by_lines_then_by_name() {
-        let languages = vec![
-            found("Rust", 3),
-            found("Python", 5),
-            found("Go", 3),
-            found("C", 3),
-        ];
-        let report = report(languages, false);
-        let names: Vec<_> = report.languages.iter().map(|row| row.name).collect();
-        assert_eq!(names, ["Python", "C", "Go", "Rust"]);
-    }
-
-    #[test]
-    fn shares_and_totals_cover_code_only() {
-        let languages = vec![
-            found("Rust", 3),
-            found("HTML", 1),
-            found("Markdown", 50),
-            found("JSON", 50),
-        ];
-        let report = report(languages, true);
-        let shares: Vec<_> = report
-            .languages
-            .iter()
-            .map(|row| (row.name, row.percent))
-            .collect();
-        assert_eq!(shares, [("Rust", 75.0), ("HTML", 25.0)]);
-        let summary = report.detail.unwrap();
-        let total = summary.total;
-        assert_eq!((total.files, total.lines, total.bytes), (2, 4, 40));
-        assert_eq!(summary.unrecognized_files, 2);
-    }
-
-    #[test]
-    fn detail_is_kept_only_when_asked_for() {
-        let plain = report(vec![found("Rust", 3)], false);
-        assert!(plain.detail.is_none());
-        assert!(plain.languages[0].detail.is_none());
-
-        let detailed = report(vec![found("Rust", 3)], true);
-        assert!(detailed.detail.is_some());
-        let row = detailed.languages[0].detail.as_ref().unwrap();
-        assert_eq!((row.stats.files, row.stats.lines), (1, 3));
-    }
-
-    #[test]
-    fn json_writes_detail_only_when_present() {
-        let languages = || vec![found("Rust", 3), found("HTML", 1)];
-        assert_eq!(
-            json(&report(languages(), false)),
-            serde_json::json!({
-                "languages": [
-                    { "name": "Rust", "percent": 75.0 },
-                    { "name": "HTML", "percent": 25.0 }
-                ]
-            })
-        );
-        assert_eq!(
-            json(&report(languages(), true)),
-            serde_json::json!({
-                "languages": [
-                    {
-                        "name": "Rust",
-                        "percent": 75.0,
-                        "kind": "programming",
-                        "files": 1,
-                        "lines": 3,
-                        "bytes": 30
-                    },
-                    {
-                        "name": "HTML",
-                        "percent": 25.0,
-                        "kind": "markup",
-                        "files": 1,
-                        "lines": 1,
-                        "bytes": 10
-                    }
-                ],
-                "total": { "files": 2, "lines": 4, "bytes": 40 },
-                "unrecognized_files": 2
-            })
-        );
-    }
-
     #[test]
     fn text_aligns_names_and_draws_bars() {
-        let report = report(vec![found("Rust", 1), found("Python", 3)], false);
+        let report = report(vec![found(".", "Rust", 1), found(".", "Python", 3)], false);
         let quarter = "█".repeat(BAR_WIDTH / 4);
         assert_eq!(
             text(&report),
@@ -448,8 +355,8 @@ mod tests {
 
     #[test]
     fn detailed_text_adds_aligned_counts_after_the_bar() {
-        let mut languages = vec![found("Rust", 7), found("JavaScript", 123_456)];
-        languages[1].1.files = 12;
+        let mut languages = vec![found(".", "Rust", 7), found(".", "JavaScript", 123_456)];
+        languages[1].stats.files = 12;
         let text = text(&report(languages, true));
         let full = "█".repeat(BAR_WIDTH);
         let sliver = format!("{:<BAR_WIDTH$}", "▏");
@@ -463,10 +370,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn detailed_text_by_bytes_counts_bytes() {
+        let selection = Selection {
+            unit: Unit::Bytes,
+            ..Selection::default()
+        };
+        let report = Report::languages(&scan(vec![found(".", "Rust", 100)]), &selection, true);
+        let full = "█".repeat(BAR_WIDTH);
+        assert_eq!(
+            text(&report),
+            format!("Rust  100.0%  {full}  1 file   1,000 bytes\n")
+        );
+    }
+
+    #[test]
+    fn directories_are_labeled_by_path() {
+        let counts = vec![found(".", "Rust", 1), found("src/app", "Rust", 3)];
+        let report = Report::directories(&scan(counts), &Selection::default(), 2, false);
+        let quarter = "█".repeat(BAR_WIDTH / 4);
+        assert_eq!(
+            text(&report),
+            format!(
+                "src/app   75.0%  {}\n.         25.0%  {quarter}\n",
+                quarter.repeat(3)
+            )
+        );
+    }
+
+    #[test]
+    fn wide_labels_are_measured_in_columns() {
+        let counts = vec![found("日本", "Rust", 1), found("abcde", "Rust", 3)];
+        let report = Report::directories(&scan(counts), &Selection::default(), 1, false);
+        let lines: Vec<_> = text_in(&report, Some(40))
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(lines[1].starts_with("日本    25.0%"), "{lines:?}");
+        assert!(lines.iter().all(|line| line.width() <= 40), "{lines:?}");
+    }
+
     /// A detailed report of one Rust file, with the commits of each day
     /// and week as its activity.
     fn report_with_activity(daily_commits: &[u64], weekly_commits: &[u64]) -> Report {
-        let mut report = report(vec![found("Rust", 3)], true);
+        let mut report = report(vec![found(".", "Rust", 3)], true);
         report.detail.as_mut().unwrap().activity = Some(Activity {
             daily_commits: daily_commits.to_vec(),
             weekly_commits: weekly_commits.to_vec(),
@@ -520,14 +467,15 @@ mod tests {
 
     #[test]
     fn narrow_text_drops_the_counts_then_shrinks_the_bars() {
-        let languages = || vec![found("Rust", 1), found("Python", 3)];
+        let languages = || vec![found(".", "Rust", 1), found(".", "Python", 3)];
         let full = "█".repeat(BAR_WIDTH);
-        let detailed = text_in(&report(vec![found("Rust", 3)], true), Some(56));
+        let one = || vec![found(".", "Rust", 3)];
+        let detailed = text_in(&report(one(), true), Some(56));
         assert_eq!(
             detailed,
             format!("Rust  100.0%  {full}  1 file   3 lines\n")
         );
-        let detailed = text_in(&report(vec![found("Rust", 3)], true), Some(55));
+        let detailed = text_in(&report(one(), true), Some(55));
         assert_eq!(detailed, format!("Rust  100.0%  {full}\n"));
         // The plain lines are 40 wide with a full bar.
         assert_eq!(
@@ -573,7 +521,7 @@ mod tests {
     #[test]
     fn text_draws_activity_when_there_are_no_shares() {
         let mut report = report_with_activity(&[0], &[1, 0, 0]);
-        report.languages.clear();
+        report.breakdown = Breakdown::Languages(Vec::new());
         assert_eq!(
             text(&report),
             "No recognized source files.\n\nActivity  █··  1 commit in the last 3 weeks\n"
@@ -581,11 +529,53 @@ mod tests {
     }
 
     #[test]
-    fn json_writes_activity_only_when_known() {
-        let report = report_with_activity(&[1, 0], &[0, 2]);
+    fn text_explains_a_breakdown_with_no_shares() {
+        for detailed in [false, true] {
+            assert_eq!(
+                text(&report(vec![found(".", "Markdown", 9)], detailed)),
+                "No recognized source files.\n"
+            );
+            let empty = vec![found(".", "Rust", 0), found(".", "C", 0)];
+            assert_eq!(
+                text(&report(empty, detailed)),
+                "Every recognized source file is empty.\n"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_text_aligns_columns_and_drops_days_that_do_not_fit() {
+        let selection = Selection::default();
+        let row = |path: &str, counts, day: Option<&str>| {
+            let day = day.map(str::to_owned);
+            RepositoryRow::new(path.into(), &scan(counts), day, &selection, false)
+        };
+        let workspace = Workspace {
+            unit: Unit::Lines,
+            repositories: vec![
+                row("alpha", vec![found(".", "Rust", 1_200)], Some("2026-12-01")),
+                row("b", vec![found(".", "Python", 1)], Some("2026-01-31")),
+                row("empty", vec![], None),
+            ],
+            warnings: None,
+        };
+        let text = |width| {
+            let mut out = Vec::new();
+            write_workspace_text(&workspace, width, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
         assert_eq!(
-            json(&report)["activity"],
-            serde_json::json!({ "daily_commits": [1, 0], "weekly_commits": [0, 2] })
+            text(None),
+            "alpha  Rust    1,200 lines  2026-12-01\n\
+             b      Python      1 line   2026-01-31\n\
+             empty              0 lines\n"
+        );
+        assert_eq!(text(Some(38)), text(None));
+        assert_eq!(
+            text(Some(37)),
+            "alpha  Rust    1,200 lines\n\
+             b      Python      1 line\n\
+             empty              0 lines\n"
         );
     }
 
@@ -606,26 +596,6 @@ mod tests {
         assert_eq!(grouped(1_234_567), "1,234,567");
         assert_eq!(count(1, 3, "file"), "  1 file ");
         assert_eq!(count(1_000, 5, "line"), "1,000 lines");
-    }
-
-    #[test]
-    fn text_explains_a_breakdown_with_no_shares() {
-        for detailed in [false, true] {
-            assert_eq!(
-                text(&report(vec![found("Markdown", 9)], detailed)),
-                "No recognized source files.\n"
-            );
-            assert_eq!(
-                text(&report(vec![found("Rust", 0), found("C", 0)], detailed)),
-                "Every recognized source file is empty.\n"
-            );
-        }
-    }
-
-    #[test]
-    fn percent_of_nothing_is_zero() {
-        assert_eq!(percent(0, 0), 0.0);
-        assert_eq!(percent(1, 4), 25.0);
     }
 
     #[test]

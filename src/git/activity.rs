@@ -1,7 +1,6 @@
-//! Reading a directory's recent activity from git.
+//! A directory's recent activity, as git recorded it.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -17,26 +16,6 @@ const DAY_SECONDS: u64 = 24 * 60 * 60;
 
 /// Seconds in a week.
 const WEEK_SECONDS: u64 = 7 * DAY_SECONDS;
-
-/// Environment variables that point git at one repository whatever
-/// directory it runs in, as `git rev-parse --local-env-vars` lists them.
-const REPOSITORY_VARIABLES: [&str; 15] = [
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR",
-    "GIT_GRAFT_FILE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_SHALLOW_FILE",
-    "GIT_WORK_TREE",
-];
 
 /// Recent work on a directory, as git recorded it, on two scales.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -85,32 +64,10 @@ fn tally(periods: &mut [u64], age: u64) {
 pub fn recent(root: &Path) -> Option<Activity> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     let since = now.saturating_sub(WEEKS as u64 * WEEK_SECONDS);
-    let mut git = Command::new("git");
-    // Set by a git hook, say, these would have git read the repository they
-    // name in place of the one around `root`.
-    for variable in REPOSITORY_VARIABLES {
-        git.env_remove(variable);
-    }
-    let output = git
-        .arg("-C")
-        .arg(root)
-        .args([
-            "log",
-            "--format=%ct",
-            &format!("--since=@{since}"),
-            "--",
-            ".",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let since = format!("--since=@{since}");
+    let stdout = super::run(root, &["log", "--format=%ct", &since, "--", "."])?;
     // Anything that is not a commit time, such as signature output that the
     // user's configuration adds, is skipped.
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let times = stdout.lines().filter_map(|line| line.trim().parse().ok());
     Some(Activity::from_commit_times(times, now))
 }
