@@ -10,8 +10,9 @@ use serde::Serialize;
 pub use self::json::{write_json, write_workspace_json};
 pub use self::text::{write_text, write_workspace_text};
 use crate::cli::Unit;
-use crate::git::Activity;
+use crate::git::{Activity, GitSummary};
 use crate::language::{Kind, Language};
+use crate::project::{Ecosystem, Fact, Project};
 use crate::scan::{Count, Scan, Skipped, Stats, Warning};
 
 /// Which counted files a report covers, and what it measures them in.
@@ -121,7 +122,7 @@ pub enum Breakdown {
     },
 }
 
-/// The ranked breakdown of one scan.
+/// The ranked breakdown of one scan, and the sections asked for beside it.
 #[derive(Debug)]
 pub struct Report {
     /// What shares are shares of.
@@ -130,6 +131,13 @@ pub struct Report {
     pub breakdown: Breakdown,
     /// What is known about the scan as a whole, in a detailed report.
     pub detail: Option<Summary>,
+    /// Recent work on the directory, which `run` adds when asked and git
+    /// can tell, the scan not knowing it.
+    pub activity: Option<Activity>,
+    /// What git says about the repository, which `run` adds when asked.
+    pub git: Option<GitSummary>,
+    /// The projects found in the directory, when asked for.
+    pub projects: Option<Vec<ProjectRow>>,
 }
 
 /// What a detailed report adds about the scan as a whole.
@@ -142,10 +150,6 @@ pub struct Summary {
     /// Files left out whatever their language.
     #[serde(rename = "skipped_files")]
     pub skipped: Skipped,
-    /// Recent work on the directory, which `run` adds when git can tell,
-    /// the scan not knowing it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub activity: Option<Activity>,
     /// Problems that left something out, in the scan's order.
     pub warnings: Vec<Warning>,
 }
@@ -155,11 +159,11 @@ impl Report {
     /// keep everything else known about them, and about the scan, alongside.
     pub fn languages(scan: &Scan, selection: &Selection, detailed: bool) -> Report {
         let (rows, total) = rank_languages(selection.covered(&scan.counts), selection, detailed);
-        Report {
-            unit: selection.unit,
-            breakdown: Breakdown::Languages(rows),
-            detail: detailed.then(|| Summary::new(scan, total)),
-        }
+        Report::new(
+            selection.unit,
+            Breakdown::Languages(rows),
+            detailed.then(|| Summary::new(scan, total)),
+        )
     }
 
     /// Rank the directory groups of `scan`, made `depth` levels deep, by the
@@ -188,10 +192,23 @@ impl Report {
                 }),
             })
             .collect();
+        Report::new(
+            selection.unit,
+            Breakdown::Directories { depth, rows },
+            detailed.then(|| Summary::new(scan, total)),
+        )
+    }
+
+    /// A report of `breakdown` in `unit`, with `detail`, and none of the
+    /// sections `run` adds.
+    fn new(unit: Unit, breakdown: Breakdown, detail: Option<Summary>) -> Report {
         Report {
-            unit: selection.unit,
-            breakdown: Breakdown::Directories { depth, rows },
-            detail: detailed.then(|| Summary::new(scan, total)),
+            unit,
+            breakdown,
+            detail,
+            activity: None,
+            git: None,
+            projects: None,
         }
     }
 }
@@ -203,7 +220,6 @@ impl Summary {
             total,
             unrecognized_files: scan.unrecognized,
             skipped: scan.skipped,
-            activity: None,
             warnings: scan.warnings.clone(),
         }
     }
@@ -255,6 +271,76 @@ fn percent(part: u64, whole: u64) -> f64 {
         0.0
     } else {
         part as f64 * 100.0 / whole as f64
+    }
+}
+
+/// One project's line in a report's projects.
+#[derive(Debug, Serialize)]
+pub struct ProjectRow {
+    /// The project's directory below the root, `/`-separated, or `.` for
+    /// the root itself.
+    pub path: String,
+    /// The ecosystem its manifest belongs to.
+    pub ecosystem: Ecosystem,
+    /// The tool that builds it, such as Cargo or pnpm.
+    pub build_tool: String,
+    /// Its framework, when its dependencies name one brx knows.
+    pub framework: Option<String>,
+    /// Its license, as its manifest or license file gives it.
+    pub license: Option<String>,
+    /// Its name, as its manifest gives it.
+    pub name: Option<String>,
+    /// The files that show it, present in a detailed report and written
+    /// after `name`.
+    #[serde(flatten)]
+    pub detail: Option<ProjectDetail>,
+}
+
+/// What a detailed report adds to each project's row.
+#[derive(Debug, Serialize)]
+pub struct ProjectDetail {
+    /// The file that identifies the project, relative to the root.
+    pub manifest: String,
+    /// The file each fact comes from, relative to the root.
+    pub evidence: Evidence,
+}
+
+/// The file each of a project's facts comes from, relative to the root.
+#[derive(Debug, Serialize)]
+pub struct Evidence {
+    /// Where the build tool comes from.
+    pub build_tool: String,
+    /// Where the framework comes from, if there is one.
+    pub framework: Option<String>,
+    /// Where the license comes from, if there is one.
+    pub license: Option<String>,
+    /// Where the name comes from, if there is one.
+    pub name: Option<String>,
+}
+
+impl ProjectRow {
+    /// The row for `project`, naming the files that show it when
+    /// `detailed`.
+    pub fn new(project: &Project, detailed: bool) -> ProjectRow {
+        let value = |fact: &Option<Fact>| fact.as_ref().map(|f| f.value.clone());
+        let evidence = |fact: &Option<Fact>| fact.as_ref().map(|f| f.evidence.clone());
+        ProjectRow {
+            path: project.path.clone(),
+            ecosystem: project.ecosystem,
+            build_tool: project.build_tool.value.clone(),
+            framework: value(&project.framework),
+            license: value(&project.license),
+            name: value(&project.name),
+            detail: detailed.then(|| ProjectDetail {
+                manifest: project.manifest.clone(),
+                evidence: Evidence {
+                    build_tool: project.build_tool.evidence.clone(),
+                    framework: evidence(&project.framework),
+                    license: evidence(&project.license),
+                    name: evidence(&project.name),
+                },
+            }),
+        }
     }
 }
 

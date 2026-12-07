@@ -4,9 +4,9 @@ use std::io::{self, Write};
 
 use unicode_width::UnicodeWidthStr;
 
-use super::{Breakdown, Report, Workspace};
+use super::{Breakdown, ProjectRow, Report, Workspace};
 use crate::cli::Unit;
-use crate::git::Activity;
+use crate::git::{Activity, GitSummary};
 use crate::scan::Stats;
 
 /// Width, in characters, of the bar drawn for a 100% share.
@@ -17,6 +17,9 @@ const MIN_BAR_WIDTH: usize = 8;
 
 /// Width of what a share line holds between the name and the bar.
 const SHARE_WIDTH: usize = "  100.0%  ".len();
+
+/// The narrowest column the labels of the sections after the shares take.
+const LABEL_WIDTH: usize = "Projects  ".len();
 
 /// One line of a breakdown, whatever it is broken down by.
 struct Share<'r> {
@@ -60,8 +63,9 @@ fn unit_word(unit: Unit) -> &'static str {
 }
 
 /// Print the report for a terminal: each share, then the recent activity
-/// when the report holds it, leaving out what does not fit in lines of
-/// `width` characters when that is known.
+/// and what git says when the report holds them, then the projects when it
+/// holds those, leaving out what does not fit in lines of `width`
+/// characters when that is known.
 pub fn write_text(report: &Report, width: Option<usize>, out: &mut impl Write) -> io::Result<()> {
     let width = width.unwrap_or(usize::MAX);
     let shares = shares(report);
@@ -84,11 +88,19 @@ pub fn write_text(report: &Report, width: Option<usize>, out: &mut impl Write) -
         name_width + SHARE_WIDTH + BAR_WIDTH + counts <= width
     });
     write_shares(&shares, bar_width, counts, measured, second, out)?;
-    let activity = report.detail.as_ref().and_then(|d| d.activity.as_ref());
-    if let Some(activity) = activity {
+    // Sections after the shares start their content under the bars.
+    let label_width = name_width + SHARE_WIDTH;
+    let git = report.git.as_ref().map(git_lines).unwrap_or_default();
+    if report.activity.is_some() || !git.is_empty() {
         writeln!(out)?;
-        let label_width = name_width + SHARE_WIDTH;
-        write_activity(activity, label_width, bar_width, width, out)?;
+        if let Some(activity) = &report.activity {
+            write_activity(activity, label_width, bar_width, width, out)?;
+        }
+        write_labeled(&git, label_width, width, out)?;
+    }
+    if let Some(projects) = &report.projects {
+        writeln!(out)?;
+        write_projects(projects, label_width, width, out)?;
     }
     Ok(())
 }
@@ -176,16 +188,137 @@ fn write_activity(
     };
     let shown = &periods[periods.len().saturating_sub(bar_width)..];
     let mut line = format!("{:<label_width$}{}", "Activity", sparkline(shown));
-    let commits = count(total(shown), 0, "commit");
-    let commits = format!(
-        "  {} in the last {} {unit}",
-        commits.trim_end(),
-        shown.len()
-    );
+    let commits = counted(total(shown), "commit");
+    let commits = format!("  {commits} in the last {} {unit}", shown.len());
     if line.chars().count() + commits.len() <= width {
         line += &commits;
     }
     writeln!(out, "{line}")
+}
+
+/// The lines that say what git knows about the repository, as labels and
+/// what follows them.
+fn git_lines(git: &GitSummary) -> Vec<(&'static str, String)> {
+    let head = git.head.as_deref().map(|id| &id[..id.len().min(7)]);
+    let mut branch = match (&git.branch, head) {
+        (Some(branch), Some(head)) => format!("{branch} at {head}"),
+        (None, Some(head)) => format!("detached at {head}"),
+        (Some(branch), None) => format!("{branch}, no commits yet"),
+        (None, None) => String::from("detached"),
+    };
+    if git.shallow {
+        branch += ", shallow clone";
+    }
+    let history = if git.commits == 0 {
+        String::from("no commits")
+    } else {
+        let mut history = format!(
+            "{} by {}",
+            counted(git.commits, "commit"),
+            counted(git.contributors, "contributor")
+        );
+        if let Some(day) = &git.last_commit {
+            history += &format!(", the last on {day}");
+        }
+        history
+    };
+    let (insertions, deletions) = (git.changes.insertions, git.changes.deletions);
+    let changes = if insertions == 0 && deletions == 0 && git.untracked_files == 0 {
+        String::from("none")
+    } else {
+        format!(
+            "+{} -{} lines, {}",
+            grouped(insertions),
+            grouped(deletions),
+            counted(git.untracked_files, "untracked file")
+        )
+    };
+    vec![
+        ("Branch", branch),
+        ("History", history),
+        ("Changes", changes),
+    ]
+}
+
+/// Print each label and what follows it on a line of its own, the latter
+/// `label_width` characters in, or nearer when that keeps every line within
+/// `width`.
+fn write_labeled(
+    lines: &[(&str, String)],
+    label_width: usize,
+    width: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let widest = lines.iter().map(|(_, text)| text.width()).max();
+    let label_width = match widest {
+        Some(widest) if label_width + widest > width => LABEL_WIDTH,
+        _ => label_width,
+    };
+    for (label, text) in lines {
+        writeln!(out, "{}", format!("{label:<label_width$}{text}").trim_end())?;
+    }
+    Ok(())
+}
+
+/// Print the projects as a table labeled `Projects`, `label_width`
+/// characters in, or nearer when that keeps every line within `width`, and
+/// leaving out names, licenses and then frameworks when it does not.
+fn write_projects(
+    projects: &[ProjectRow],
+    label_width: usize,
+    width: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if projects.is_empty() {
+        return write_labeled(
+            &[("Projects", String::from("none"))],
+            label_width,
+            width,
+            out,
+        );
+    }
+    let cells: Vec<[&str; 5]> = projects
+        .iter()
+        .map(|project| {
+            [
+                project.path.as_str(),
+                project.build_tool.as_str(),
+                project.framework.as_deref().unwrap_or(""),
+                project.license.as_deref().unwrap_or(""),
+                project.name.as_deref().unwrap_or(""),
+            ]
+        })
+        .collect();
+    let column_width = |column: usize| cells.iter().map(|row| row[column].width()).max();
+    // A column no project has anything in takes no room.
+    let mut columns: Vec<usize> = (0..5).filter(|&c| column_width(c) > Some(0)).collect();
+    let table = |columns: &[usize]| -> Vec<String> {
+        let widths: Vec<_> = columns
+            .iter()
+            .map(|&c| column_width(c).unwrap_or(0))
+            .collect();
+        let line = |row: &[&str; 5]| {
+            let padded = columns.iter().zip(&widths);
+            let padded = padded.map(|(&column, &width)| pad(row[column], width));
+            padded.collect::<Vec<_>>().join("  ").trim_end().to_owned()
+        };
+        cells.iter().map(line).collect()
+    };
+    let lines = loop {
+        let lines = table(&columns);
+        let widest = lines.iter().map(|line| line.width()).max().unwrap_or(0);
+        // The path and the build tool stay, and the line wraps past them.
+        if LABEL_WIDTH + widest <= width || columns.len() <= 2 {
+            break lines;
+        }
+        columns.pop();
+    };
+    let labeled: Vec<_> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| (if i == 0 { "Projects" } else { "" }, line))
+        .collect();
+    write_labeled(&labeled, label_width, width, out)
 }
 
 /// Print the workspace overview for a terminal: each repository's path,
@@ -266,6 +399,11 @@ fn count(n: u64, width: usize, unit: &str) -> String {
     format!("{:>width$} {unit}", grouped(n))
 }
 
+/// Write `n` grouped, followed by `unit`, made plural unless `n` is 1.
+fn counted(n: u64, unit: &str) -> String {
+    count(n, 0, unit).trim_end().to_owned()
+}
+
 /// Write `n` with a comma between each group of three digits.
 fn grouped(n: u64) -> String {
     let digits = n.to_string();
@@ -299,7 +437,9 @@ fn bar(percent: f64, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::Changes;
     use crate::language;
+    use crate::project::{Ecosystem, Fact, Project};
     use crate::report::{RepositoryRow, Selection};
     use crate::scan::{Count, Scan};
 
@@ -414,7 +554,7 @@ mod tests {
     /// and week as its activity.
     fn report_with_activity(daily_commits: &[u64], weekly_commits: &[u64]) -> Report {
         let mut report = report(vec![found(".", "Rust", 3)], true);
-        report.detail.as_mut().unwrap().activity = Some(Activity {
+        report.activity = Some(Activity {
             daily_commits: daily_commits.to_vec(),
             weekly_commits: weekly_commits.to_vec(),
         });
@@ -541,6 +681,169 @@ mod tests {
                 "Every recognized source file is empty.\n"
             );
         }
+    }
+
+    /// What git says about a repository on `main` with some history and
+    /// some changes.
+    fn git() -> GitSummary {
+        GitSummary {
+            branch: Some(String::from("main")),
+            head: Some(String::from("0123456789abcdef0123456789abcdef01234567")),
+            shallow: false,
+            commits: 1_204,
+            contributors: 12,
+            last_commit: Some(String::from("2026-12-06")),
+            changes: Changes {
+                insertions: 1_120,
+                deletions: 30,
+            },
+            untracked_files: 1,
+        }
+    }
+
+    #[test]
+    fn text_says_what_git_knows_after_the_activity() {
+        let mut report = report_with_activity(&[0, 1], &[1, 0]);
+        report.git = Some(git());
+        let lines: Vec<_> = text(&report).lines().skip(2).map(str::to_owned).collect();
+        assert_eq!(
+            lines,
+            [
+                "Activity      █·  1 commit in the last 2 weeks",
+                "Branch        main at 0123456",
+                "History       1,204 commits by 12 contributors, the last on 2026-12-06",
+                "Changes       +1,120 -30 lines, 1 untracked file",
+            ]
+        );
+    }
+
+    #[test]
+    fn git_lines_tell_detached_empty_shallow_and_clean_repositories_apart() {
+        let detached = GitSummary {
+            branch: None,
+            shallow: true,
+            ..git()
+        };
+        assert_eq!(
+            git_lines(&detached)[0].1,
+            "detached at 0123456, shallow clone"
+        );
+        let empty = GitSummary {
+            head: None,
+            commits: 0,
+            contributors: 0,
+            last_commit: None,
+            changes: Changes::default(),
+            untracked_files: 0,
+            ..git()
+        };
+        let lines: Vec<_> = git_lines(&empty)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        assert_eq!(lines, ["main, no commits yet", "no commits", "none"]);
+    }
+
+    #[test]
+    fn git_lines_move_left_rather_than_overflow() {
+        let mut report = report(vec![found(".", "JavaScript", 3)], false);
+        report.git = Some(git());
+        // "JavaScript" and the share take 20 columns, the history 56.
+        let history = |width| {
+            let text = text_in(&report, Some(width));
+            text.lines().nth(3).unwrap().to_owned()
+        };
+        assert!(history(76).starts_with(&format!("{:20}1,204", "History")));
+        assert!(history(75).starts_with(&format!("{:10}1,204", "History")));
+    }
+
+    /// A project of `ecosystem` built by `tool` in `path`, with `facts`
+    /// (framework, license and name) taken from its manifest.
+    fn project(
+        path: &str,
+        ecosystem: Ecosystem,
+        tool: &str,
+        facts: [Option<&str>; 3],
+    ) -> ProjectRow {
+        let manifest = format!("{path}/manifest");
+        let fact = |value: &str| Fact {
+            value: value.to_owned(),
+            evidence: manifest.clone(),
+        };
+        let project = Project {
+            path: path.to_owned(),
+            ecosystem,
+            manifest: manifest.clone(),
+            build_tool: fact(tool),
+            framework: facts[0].map(fact),
+            license: facts[1].map(fact),
+            name: facts[2].map(fact),
+        };
+        ProjectRow::new(&project, false)
+    }
+
+    #[test]
+    fn projects_are_a_table_after_the_rest() {
+        let mut report = report(vec![found(".", "Rust", 3)], false);
+        report.projects = Some(vec![
+            project(
+                ".",
+                Ecosystem::Cargo,
+                "Cargo",
+                [None, Some("MIT"), Some("brx")],
+            ),
+            project(
+                "web",
+                Ecosystem::Npm,
+                "pnpm",
+                [Some("Next.js"), None, Some("site")],
+            ),
+            project(
+                "infra",
+                Ecosystem::Terraform,
+                "Terraform",
+                [None, None, None],
+            ),
+        ]);
+        let full = "█".repeat(BAR_WIDTH);
+        assert_eq!(
+            text(&report),
+            format!(
+                "Rust  100.0%  {full}\n\
+                 \n\
+                 Projects      .      Cargo               MIT  brx\n\
+                 \x20             web    pnpm       Next.js       site\n\
+                 \x20             infra  Terraform\n"
+            )
+        );
+        // Names go first, then licenses, then frameworks.
+        let lines = |width| {
+            let text = text_in(&report, Some(width));
+            text.lines().skip(2).map(str::to_owned).collect::<Vec<_>>()
+        };
+        // The widest line is 36 columns, without names 30, without licenses
+        // 25 and without frameworks 16.
+        assert_eq!(
+            lines(50)[1],
+            format!("{:14}web    pnpm       Next.js       site", "")
+        );
+        assert_eq!(
+            lines(49)[1],
+            format!("{:10}web    pnpm       Next.js       site", "")
+        );
+        assert_eq!(lines(45)[1], format!("{:14}web    pnpm       Next.js", ""));
+        assert_eq!(lines(40)[0], "Projects  .      Cargo               MIT");
+        assert_eq!(lines(39)[1], format!("{:14}web    pnpm       Next.js", ""));
+        assert_eq!(lines(35)[1], format!("{:10}web    pnpm       Next.js", ""));
+        assert_eq!(lines(34)[1], format!("{:14}web    pnpm", ""));
+        assert_eq!(lines(10)[2], format!("{:10}infra  Terraform", ""));
+    }
+
+    #[test]
+    fn no_projects_is_said_so() {
+        let mut report = report(vec![found(".", "Rust", 3)], false);
+        report.projects = Some(Vec::new());
+        assert!(text(&report).ends_with("\n\nProjects      none\n"));
     }
 
     #[test]

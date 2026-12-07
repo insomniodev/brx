@@ -124,15 +124,19 @@ fn commits(report: &Value, scale: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Run `brx` with `args` in `dir` and parse its JSON output.
+/// Run `brx` with `args` in `dir`, which must succeed, and parse its JSON
+/// output, which must name the schema version.
 fn json(dir: &Path, args: &[&str]) -> Value {
     let output = brx_cmd(dir)
         .args(["--format", "json"])
         .args(args)
         .output()
         .unwrap();
-    assert!(output.status.success());
-    serde_json::from_slice(&output.stdout).unwrap()
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{args:?}: {stderr}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1, "{report}");
+    report
 }
 
 /// Make `path` unreadable, run `check`, then restore it so the fixture can be
@@ -266,7 +270,7 @@ fn long_adds_files_and_lines_to_each_line() {
 }
 
 #[test]
-fn long_adds_recent_activity_in_a_git_repository() {
+fn activity_adds_recent_commits_in_a_git_repository() {
     let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
         return;
     };
@@ -282,16 +286,14 @@ fn long_adds_recent_activity_in_a_git_repository() {
     let mut expected = vec![0; 24];
     expected[21] = 1;
     expected[23] = 2;
-    let report = json(dir.path(), &["-l"]);
+    let report = json(dir.path(), &["--activity"]);
     assert_eq!(commits(&report, "weekly_commits"), expected);
     // No commit is in the older half of the weeks, so text draws the days.
     expected[21] = 0;
     expected[9] = 1;
     assert_eq!(commits(&report, "daily_commits"), expected);
 
-    let output = brx_cmd(dir.path()).arg("-l").output().unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stdout = text(dir.path(), &["--activity"]);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{stdout}");
     assert_eq!(lines[1], "", "{stdout}");
@@ -316,9 +318,7 @@ fn activity_moves_up_to_weeks_once_they_fill_half_the_line() {
     fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
     commit_all(dir.path(), 0);
 
-    let output = brx_cmd(dir.path()).arg("-l").output().unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stdout = text(dir.path(), &["--activity"]);
     let spark = format!("{}█{}█", "·".repeat(10), "·".repeat(12));
     let activity = stdout.lines().last().unwrap();
     assert!(
@@ -328,16 +328,17 @@ fn activity_moves_up_to_weeks_once_they_fill_half_the_line() {
 }
 
 #[test]
-fn activity_is_a_detail() {
+fn activity_is_added_only_when_asked_for() {
     let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
         return;
     };
     commit_all(dir.path(), 0);
-    let report = json(dir.path(), &[]);
-    assert!(report.get("activity").is_none(), "{report}");
-    let output = brx_cmd(dir.path()).output().unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    for args in [&[][..], &["-l"]] {
+        let report = json(dir.path(), args);
+        assert!(report.get("activity").is_none(), "{args:?}: {report}");
+        let stdout = text(dir.path(), args);
+        assert_eq!(stdout.lines().count(), 1, "{args:?}: {stdout}");
+    }
 }
 
 #[test]
@@ -350,8 +351,8 @@ fn activity_covers_only_the_scanned_directory() {
     commit_all(dir.path(), 0);
 
     let commits = |args: &[&str]| commits(&json(dir.path(), args), "weekly_commits")[23];
-    assert_eq!(commits(&["-l"]), 2);
-    assert_eq!(commits(&["-l", "sub"]), 1);
+    assert_eq!(commits(&["--activity"]), 2);
+    assert_eq!(commits(&["--activity", "sub"]), 1);
 }
 
 #[test]
@@ -367,7 +368,7 @@ fn activity_is_of_the_scanned_directory_whatever_the_environment_names() {
 
     // What git sets for a hook that runs in `other`.
     let output = brx_cmd(scanned.path())
-        .args(["-l", "-f", "json"])
+        .args(["--activity", "-f", "json"])
         .env("GIT_DIR", other.path().join(".git"))
         .env("GIT_WORK_TREE", other.path())
         .env("GIT_INDEX_FILE", other.path().join(".git/index"))
@@ -376,46 +377,6 @@ fn activity_is_of_the_scanned_directory_whatever_the_environment_names() {
     assert!(output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(commits(&report, "weekly_commits")[23], 1, "{report}");
-}
-
-#[test]
-fn leaves_activity_out_without_a_repository() {
-    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
-    let report = json(dir.path(), &["-l"]);
-    assert!(report.get("activity").is_none(), "{report}");
-    let output = brx_cmd(dir.path()).arg("-l").output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.lines().count(), 1, "{stdout}");
-}
-
-#[test]
-fn leaves_activity_out_before_the_first_commit() {
-    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
-        return;
-    };
-    let report = json(dir.path(), &["-l"]);
-    assert!(report.get("activity").is_none(), "{report}");
-}
-
-#[test]
-fn leaves_activity_out_when_git_is_not_installed() {
-    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
-        return;
-    };
-    commit_all(dir.path(), 0);
-    // A search path that holds no programs at all.
-    let output = brx_cmd(dir.path())
-        .args(["-l", "-f", "json"])
-        .env("PATH", dir.path().join("no-programs"))
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report.get("activity").is_none(), "{report}");
-    assert_eq!(names(&report), ["Rust"]);
 }
 
 #[test]
@@ -461,50 +422,6 @@ fn says_so_when_nothing_is_recognized() {
         .assert()
         .success()
         .stdout("No recognized source files.\n");
-}
-
-#[test]
-fn json_has_the_documented_shapes() {
-    let dir = fixture(&[
-        ("main.rs", "fn main() {}\n"),
-        ("page.html", "<p>\n"),
-        ("notes.md", "# hi\n"),
-        ("logo.png", ""),
-    ]);
-    assert_eq!(
-        json(dir.path(), &[]),
-        serde_json::json!({
-            "languages": [
-                { "name": "HTML", "percent": 50.0 },
-                { "name": "Rust", "percent": 50.0 }
-            ]
-        })
-    );
-    assert_eq!(
-        json(dir.path(), &["-l"]),
-        serde_json::json!({
-            "languages": [
-                {
-                    "name": "HTML",
-                    "kind": "markup",
-                    "files": 1,
-                    "lines": 1,
-                    "bytes": 4,
-                    "percent": 50.0
-                },
-                {
-                    "name": "Rust",
-                    "kind": "programming",
-                    "files": 1,
-                    "lines": 1,
-                    "bytes": 13,
-                    "percent": 50.0
-                }
-            ],
-            "total": { "files": 2, "lines": 2, "bytes": 17 },
-            "unrecognized_files": 1
-        })
-    );
 }
 
 #[test]
@@ -618,23 +535,9 @@ fn fails_on_a_missing_directory() {
     brx_cmd(dir.path())
         .arg("missing")
         .assert()
-        .failure()
+        .code(1)
+        .stdout("")
         .stderr(contains("brx: missing is not a directory"));
-}
-
-/// Run `brx` with `args` in `dir` and parse its output, which must be
-/// versioned JSON.
-fn versioned(dir: &Path, args: &[&str]) -> Value {
-    let output = brx_cmd(dir)
-        .args(["--format", "json-v1"])
-        .args(args)
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{args:?}: {stderr}");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["schema_version"], 1, "{report}");
-    report
 }
 
 /// Run `brx` with `args` in `dir`, which must succeed, and return its text.
@@ -655,10 +558,10 @@ fn paths<'r>(report: &'r Value, rows: &str) -> Vec<&'r str> {
         .collect()
 }
 
-/// The values `--by` takes, as versioned JSON names the unit.
+/// The values `--unit` takes, as JSON names the unit.
 const UNITS: [&str; 3] = ["lines", "bytes", "files"];
 
-/// The skipped files of a detailed versioned report, as written.
+/// The skipped files of a detailed report, as written.
 fn skipped(binary: u64, generated: u64, vendored: u64, documentation: u64) -> Value {
     serde_json::json!({
         "binary": binary,
@@ -679,7 +582,7 @@ fn by_ranks_lines_bytes_or_files() {
         ("c3.c", ""),
     ]);
     let ranked = |unit| {
-        let report = versioned(dir.path(), &["--by", unit, "-l"]);
+        let report = json(dir.path(), &["--unit", unit, "-l"]);
         assert_eq!(report["unit"], unit, "{report}");
         assert_eq!(report["report"], "languages", "{report}");
         let names: Vec<String> = names(&report).into_iter().map(String::from).collect();
@@ -703,19 +606,19 @@ fn by_ranks_lines_bytes_or_files() {
 fn zero_totals_give_zero_percentages() {
     let dir = fixture(&[("e.py", ""), ("f.rs", "")]);
     for unit in UNITS {
-        let report = versioned(dir.path(), &["--by", unit, "-l"]);
+        let report = json(dir.path(), &["--unit", unit, "-l"]);
         let expected = if unit == "files" { 50.0 } else { 0.0 };
         for row in report["languages"].as_array().unwrap() {
             assert_eq!(row["percent"].as_f64(), Some(expected), "{unit}: {report}");
         }
         assert_eq!(report["total"]["files"], 2, "{report}");
     }
-    let legacy = json(dir.path(), &[]);
-    for row in legacy["languages"].as_array().unwrap() {
-        assert_eq!(row["percent"].as_f64(), Some(0.0), "{legacy}");
+    let plain = json(dir.path(), &[]);
+    for row in plain["languages"].as_array().unwrap() {
+        assert_eq!(row["percent"].as_f64(), Some(0.0), "{plain}");
     }
     assert_eq!(
-        text(dir.path(), &["--by", "bytes"]),
+        text(dir.path(), &["--unit", "bytes"]),
         "Every recognized source file is empty.\n"
     );
 }
@@ -729,30 +632,13 @@ fn by_lines_is_the_default() {
     ]);
     for args in [&[][..], &["-l"]] {
         let bare = text(dir.path(), args);
-        let by_lines = text(dir.path(), &[args, &["--by", "lines"]].concat());
+        let by_lines = text(dir.path(), &[args, &["--unit", "lines"]].concat());
         assert_eq!(bare, by_lines, "{args:?}");
     }
 }
 
 #[test]
-fn json_keeps_the_0_1_shape_for_languages_by_lines() {
-    let dir = fixture(&[
-        ("main.rs", "fn main() {}\n"),
-        ("page.html", "<p>\n"),
-        ("logo.png", ""),
-    ]);
-    for args in [&[][..], &["-l"]] {
-        let bare = json(dir.path(), args);
-        let by_lines = json(dir.path(), &[args, &["--by", "lines"]].concat());
-        assert_eq!(bare, by_lines, "{args:?}");
-        assert!(bare.get("schema_version").is_none(), "{bare}");
-        assert!(bare.get("skipped_files").is_none(), "{bare}");
-        assert!(bare.get("warnings").is_none(), "{bare}");
-    }
-}
-
-#[test]
-fn json_v1_has_the_versioned_shape() {
+fn json_has_the_documented_shape() {
     use serde_json::json;
 
     let dir = fixture(&[
@@ -762,7 +648,7 @@ fn json_v1_has_the_versioned_shape() {
         ("logo.png", ""),
     ]);
     assert_eq!(
-        versioned(dir.path(), &[]),
+        json(dir.path(), &[]),
         json!({
             "schema_version": 1,
             "report": "languages",
@@ -800,40 +686,47 @@ fn json_v1_has_the_versioned_shape() {
         "skipped_files": skipped(0, 0, 0, 0),
         "warnings": []
     });
-    assert_eq!(versioned(dir.path(), &["-l", "--by", "bytes"]), detailed);
-    // A report brx 0.1 could not make is versioned under `-f json` too.
-    assert_eq!(json(dir.path(), &["-l", "--by", "bytes"]), detailed);
+    assert_eq!(json(dir.path(), &["-l", "--unit", "bytes"]), detailed);
 }
 
 #[test]
-fn json_is_versioned_for_every_other_report() {
+fn json_names_its_report_and_unit_whatever_the_options() {
     let dir = fixture(&[
         ("repo/.git/HEAD", "ref: refs/heads/main\n"),
         ("repo/main.rs", "fn main() {}\n"),
     ]);
-    for (args, report) in [
-        (&["--by", "bytes"][..], "languages"),
-        (&["--by", "files"], "languages"),
-        (&["--group-by", "directory"], "directories"),
-        (&["--repos", "."], "repositories"),
+    for (args, report, unit) in [
+        (&[][..], "languages", "lines"),
+        (&["-l"], "languages", "lines"),
+        (&["--unit", "bytes"], "languages", "bytes"),
+        (&["--unit", "files"], "languages", "files"),
+        (&["--group-by", "directory"], "directories", "lines"),
+        (&["--repos"], "repositories", "lines"),
     ] {
-        for format in ["json", "json-v1"] {
-            let output = brx_cmd(dir.path())
-                .args(["-f", format])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{args:?}");
-            let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(document["schema_version"], 1, "{args:?}: {document}");
-            assert_eq!(document["report"], report, "{args:?}: {document}");
-            assert!(document["unit"].is_string(), "{args:?}: {document}");
-        }
+        let document = json(dir.path(), args);
+        assert_eq!(document["report"], report, "{args:?}: {document}");
+        assert_eq!(document["unit"], unit, "{args:?}: {document}");
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn group_by_directory_has_the_versioned_shape() {
+fn json_keeps_its_shape_when_git_cannot_answer() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
+    let bin = fake_git("exit 1");
+    let asked = brx_cmd(dir.path())
+        .args(["-f", "json", "--git", "--activity"])
+        .env("PATH", bin.path())
+        .output()
+        .unwrap();
+    assert!(asked.status.success());
+    assert_ne!(String::from_utf8(asked.stderr).unwrap(), "");
+    let asked: Value = serde_json::from_slice(&asked.stdout).unwrap();
+    assert_eq!(asked, json(dir.path(), &[]));
+}
+
+#[test]
+fn group_by_directory_has_the_documented_shape() {
     use serde_json::json;
 
     let dir = fixture(&[("main.rs", "fn main() {}\n"), ("src/lib.rs", "fn a() {}\n")]);
@@ -842,7 +735,7 @@ fn group_by_directory_has_the_versioned_shape() {
                  "files": 1, "lines": 1, "bytes": bytes }])
     };
     assert_eq!(
-        versioned(dir.path(), &["--group-by", "directory", "-l"]),
+        json(dir.path(), &["--group-by", "directory", "-l"]),
         json!({
             "schema_version": 1,
             "report": "directories",
@@ -874,7 +767,7 @@ fn group_by_directory_folds_files_into_their_ancestor_at_depth() {
     ]);
     let groups = |args: &[&str]| {
         let args = [&["--group-by", "directory"][..], args].concat();
-        let report = versioned(dir.path(), &args);
+        let report = json(dir.path(), &args);
         let rows: Vec<(String, f64)> = report["directories"]
             .as_array()
             .unwrap()
@@ -917,7 +810,7 @@ fn directory_ties_are_broken_by_path() {
         ("a/y.py", "pass\n"),
     ]);
     for unit in ["lines", "files"] {
-        let report = versioned(dir.path(), &["--group-by", "directory", "--by", unit]);
+        let report = json(dir.path(), &["--group-by", "directory", "--unit", unit]);
         assert_eq!(paths(&report, "directories"), ["a", "b", "c"], "{unit}");
     }
     let stdout = text(dir.path(), &["--group-by", "directory"]);
@@ -952,11 +845,11 @@ fn directory_totals_equal_language_totals() {
     ];
     for unit in UNITS {
         for filter in filters {
-            let args = [&["-l", "--by", unit][..], filter].concat();
-            let languages = versioned(dir.path(), &args);
+            let args = [&["-l", "--unit", unit][..], filter].concat();
+            let languages = json(dir.path(), &args);
             for depth in ["1", "2"] {
                 let grouped = [&args[..], &["--group-by", "directory", "--depth", depth]].concat();
-                let directories = versioned(dir.path(), &grouped);
+                let directories = json(dir.path(), &grouped);
                 assert_eq!(languages["total"], directories["total"], "{grouped:?}");
                 let mut sum = [0, 0, 0];
                 for row in directories["directories"].as_array().unwrap() {
@@ -993,14 +886,18 @@ fn rejects_an_invalid_depth() {
 }
 
 #[test]
-fn depth_requires_group_by() {
-    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
-    brx_cmd(dir.path())
-        .args(["--depth", "2"])
-        .assert()
-        .code(2)
-        .stdout("")
-        .stderr(contains("--group-by"));
+fn depth_alone_groups_by_directory() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n"), ("a/b/x.rs", "fn x() {}\n")]);
+    for depth in ["1", "2"] {
+        let alone = json(dir.path(), &["--depth", depth, "-l"]);
+        assert_eq!(alone["report"], "directories", "{alone}");
+        let named = ["--group-by", "directory", "--depth", depth, "-l"];
+        assert_eq!(alone, json(dir.path(), &named), "{depth}");
+    }
+    assert_eq!(
+        text(dir.path(), &["--depth", "1"]),
+        text(dir.path(), &["--group-by", "directory"])
+    );
 }
 
 #[test]
@@ -1080,9 +977,12 @@ fn repos_lists_each_child_working_tree_in_path_order() {
         ("ws/a/nested/.git/HEAD", "ref: refs/heads/main\n"),
         ("ws/file.rs", "fn f() {}\n"),
     ]);
-    let report = versioned(dir.path(), &["--repos", "ws"]);
+    let report = json(dir.path(), &["--repos", "ws"]);
     assert_eq!(report["report"], "repositories");
     assert_eq!(paths(&report, "repositories"), ["a", "b", "linked"]);
+    // The workspace is PATH, wherever it is named, and `.` without one.
+    assert_eq!(json(dir.path(), &["ws", "--repos"]), report);
+    assert_eq!(json(&dir.path().join("ws"), &["--repos"]), report);
     let stdout = text(dir.path(), &["--repos", "ws"]);
     let names: Vec<_> = stdout
         .lines()
@@ -1113,14 +1013,14 @@ fn repos_rows_agree_with_a_scan_of_each_repository() {
     ];
     for unit in UNITS {
         for option in options {
-            let args = [&["-l", "--by", unit][..], option].concat();
-            let overview = versioned(dir.path(), &[&args[..], &["--repos", "ws"]].concat());
+            let args = [&["-l", "--unit", unit][..], option].concat();
+            let overview = json(dir.path(), &[&args[..], &["--repos", "ws"]].concat());
             assert_eq!(overview["unit"], unit);
             let rows = overview["repositories"].as_array().unwrap();
             assert_eq!(rows.len(), 2, "{overview}");
             for row in rows {
                 let path = format!("ws/{}", row["path"].as_str().unwrap());
-                let alone = versioned(dir.path(), &[&args[..], &[&path]].concat());
+                let alone = json(dir.path(), &[&args[..], &[&path]].concat());
                 let leading = alone["languages"].get(0).map(|l| l["name"].clone());
                 assert_eq!(row["total"], alone["total"][unit], "{args:?} {path}");
                 assert_eq!(row["language"], leading.unwrap_or(Value::Null), "{args:?}");
@@ -1153,7 +1053,7 @@ fn repos_shows_an_empty_repository_without_a_last_commit() {
     let day = String::from_utf8(log.stdout).unwrap().trim().to_owned();
 
     assert_eq!(
-        versioned(dir.path(), &["--repos", "."]),
+        json(dir.path(), &["--repos", "."]),
         serde_json::json!({
             "schema_version": 1,
             "report": "repositories",
@@ -1182,7 +1082,7 @@ fn repos_never_dates_a_repository_by_the_one_around_it() {
     };
     fs::write(dir.path().join("ws/fake/main.rs"), "fn main() {}\n").unwrap();
     commit_all(dir.path(), 0);
-    let report = versioned(dir.path(), &["--repos", "ws"]);
+    let report = json(dir.path(), &["--repos", "ws"]);
     assert_eq!(report["repositories"][0]["path"], "fake", "{report}");
     assert_eq!(
         report["repositories"][0]["last_commit"],
@@ -1216,7 +1116,7 @@ fn repos_warns_about_an_unreadable_repository_and_lists_the_rest() {
     let can_list = |path: &Path| fs::read_dir(path).is_ok();
     while_unreadable(&dir.path().join("locked"), can_list, || {
         let output = brx_cmd(dir.path())
-            .args(["--repos", ".", "-l", "-f", "json-v1"])
+            .args(["--repos", ".", "-l", "-f", "json"])
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -1231,7 +1131,7 @@ fn repos_warns_about_an_unreadable_repository_and_lists_the_rest() {
         brx_cmd(dir.path())
             .args(["--repos", ".", "--strict"])
             .assert()
-            .code(1)
+            .code(3)
             .stdout(contains("ok"))
             .stdout(contains("zz"))
             .stderr(contains("brx: incomplete scan: 1 warning\n"));
@@ -1239,11 +1139,14 @@ fn repos_warns_about_an_unreadable_repository_and_lists_the_rest() {
 }
 
 #[test]
-fn repos_conflicts_with_a_path_and_group_by() {
+fn repos_conflicts_with_grouping_and_sections() {
     let dir = fixture(&[("repo/.git/HEAD", ""), ("repo/main.rs", "fn main() {}\n")]);
     for args in [
-        &["--repos", ".", "repo"][..],
-        &["--repos", ".", "--group-by", "directory"],
+        &["--repos", "--group-by", "directory"][..],
+        &["--repos", "--depth", "2"],
+        &["--repos", "--git"],
+        &["--repos", "--activity"],
+        &["--repos", "--projects"],
     ] {
         brx_cmd(dir.path())
             .args(args)
@@ -1252,6 +1155,13 @@ fn repos_conflicts_with_a_path_and_group_by() {
             .stdout("")
             .stderr(contains("cannot be used with"));
     }
+    // PATH is the only directory a run names.
+    brx_cmd(dir.path())
+        .args(["--repos", ".", "repo"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(contains("unexpected argument 'repo'"));
 }
 
 #[test]
@@ -1387,7 +1297,7 @@ fn skips_binary_generated_and_vendored_files() {
         ("node_modules/pkg/LICENSE", "MIT\n"),
         ("LICENSE", "MIT\n"),
     ]);
-    let report = versioned(dir.path(), &["-l"]);
+    let report = json(dir.path(), &["-l"]);
     assert_eq!(names(&report), ["Rust"]);
     assert_eq!(report["total"]["files"], 1);
     assert_eq!(report["skipped_files"], skipped(1, 3, 3, 0));
@@ -1414,7 +1324,7 @@ fn gitattributes_overrides_classification() {
         ("macros.inc", "m!{}\nm!{}\nm!{}\n"),
         ("README.md", "# a\n"),
     ]);
-    let report = versioned(dir.path(), &["-l"]);
+    let report = json(dir.path(), &["-l"]);
     assert_eq!(names(&report), ["Rust", "C", "JavaScript", "Markdown"]);
     assert_eq!(report["languages"][0]["files"], 2);
     assert_eq!(report["total"]["lines"], 8);
@@ -1440,7 +1350,7 @@ fn detects_file_name_families_ambiguous_headers_and_wrapped_shebangs() {
 fn strict_fails_after_writing_the_whole_report() {
     for (rules, count) in [("[z-a]\n", "1 warning"), ("[z-a]\n[y-b]\n", "2 warnings")] {
         let dir = fixture(&[(".gitignore", rules), ("main.rs", "fn main() {}\n")]);
-        for args in [&[][..], &["-l", "-f", "json-v1"]] {
+        for args in [&[][..], &["-l", "-f", "json"]] {
             let lenient = brx_cmd(dir.path()).args(args).output().unwrap();
             assert!(lenient.status.success());
             let strict = brx_cmd(dir.path())
@@ -1448,7 +1358,7 @@ fn strict_fails_after_writing_the_whole_report() {
                 .arg("--strict")
                 .output()
                 .unwrap();
-            assert_eq!(strict.status.code(), Some(1), "{args:?}");
+            assert_eq!(strict.status.code(), Some(3), "{args:?}");
             assert_eq!(strict.stdout, lenient.stdout, "{args:?}");
             let stderr = String::from_utf8(strict.stderr).unwrap();
             let expected = format!(
@@ -1464,6 +1374,12 @@ fn strict_fails_after_writing_the_whole_report() {
         .assert()
         .success()
         .stderr("");
+    // A run that writes no report fails as it does without --strict.
+    brx_cmd(clean.path())
+        .args(["--strict", "missing"])
+        .assert()
+        .code(1)
+        .stdout("");
 }
 
 #[cfg(unix)]
@@ -1530,7 +1446,7 @@ fn release_gate_views_agree_on_one_fixture() {
                 .arg("--strict")
                 .output()
                 .unwrap();
-            assert_eq!(strict.status.code(), Some(1), "{view:?}");
+            assert_eq!(strict.status.code(), Some(3), "{view:?}");
             assert_eq!(strict.stdout, lenient.stdout, "{view:?}");
             let warnings = String::from_utf8(lenient.stderr).unwrap();
             let expected = format!("{warnings}brx: incomplete scan: 3 warnings\n");
@@ -1541,8 +1457,8 @@ fn release_gate_views_agree_on_one_fixture() {
         assert_eq!(diagnostics[0], diagnostics[2]);
 
         let detailed = |view: &[&str], unit: &str| {
-            let args = [&filters[..], &["-l", "--by", unit], view].concat();
-            versioned(dir.path(), &args)
+            let args = [&filters[..], &["-l", "--unit", unit], view].concat();
+            json(dir.path(), &args)
         };
         let languages = detailed(views[0], "lines");
         assert_eq!(names(&languages), ["Rust", "Python", "C"]);
@@ -1594,4 +1510,372 @@ fn release_gate_views_agree_on_one_fixture() {
             }
         }
     });
+}
+
+/// What `git` with `args` prints in `dir`, trimmed, failing the test if it
+/// fails.
+fn git_says(dir: &Path, args: &[&str]) -> String {
+    let output = git(dir, args, 0).unwrap();
+    assert_git_succeeded(&output);
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Run `brx` with `args` in `dir`, which must succeed, returning its JSON
+/// and what it wrote to stderr.
+fn json_and_warnings(dir: &Path, args: &[&str]) -> (Value, String) {
+    let output = brx_cmd(dir).args(args).output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{args:?}: {stderr}");
+    (serde_json::from_slice(&output.stdout).unwrap(), stderr)
+}
+
+/// A directory holding a program named `git` that runs `script` with `sh`,
+/// for a search path where it is the only git.
+#[cfg(unix)]
+fn fake_git(script: &str) -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = TempDir::new().unwrap();
+    let git = bin.path().join("git");
+    fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[test]
+fn git_summarizes_the_repository_and_the_changes_under_the_directory() {
+    let Some(dir) = repository(&[
+        ("main.rs", "fn main() {}\n"),
+        ("sub/lib.rs", "fn a() {}\nfn b() {}\n"),
+    ]) else {
+        return;
+    };
+    commit_all(dir.path(), 3);
+    fs::write(dir.path().join("sub/more.rs"), "fn c() {}\n").unwrap();
+    assert_git_succeeded(&git(dir.path(), &["add", "--all"], 1).unwrap());
+    let ann = ["-c", "user.name=Ann", "-c", "user.email=ann@example.com"];
+    let commit = [&ann[..], &["commit", "--message", "more"]].concat();
+    assert_git_succeeded(&git(dir.path(), &commit, 1).unwrap());
+    // One line changed and one added in a tracked file, one staged file of
+    // one line, and one untracked file.
+    fs::write(
+        dir.path().join("sub/lib.rs"),
+        "fn a() {}\nfn x() {}\nfn y() {}\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("staged.rs"), "fn s() {}\n").unwrap();
+    assert_git_succeeded(&git(dir.path(), &["add", "staged.rs"], 0).unwrap());
+    fs::write(dir.path().join("sub/new.rs"), "fn n() {}\n").unwrap();
+
+    let branch = git_says(dir.path(), &["symbolic-ref", "--short", "HEAD"]);
+    let head = git_says(dir.path(), &["rev-parse", "HEAD"]);
+    let day = git_says(dir.path(), &["log", "-1", "--format=%cs"]);
+    let report = json(dir.path(), &["--git"]);
+    assert_eq!(
+        report["git"],
+        serde_json::json!({
+            "branch": branch,
+            "head": head,
+            "shallow": false,
+            "commits": 2,
+            "contributors": 2,
+            "last_commit": day,
+            "changes": { "insertions": 3, "deletions": 1 },
+            "untracked_files": 1
+        })
+    );
+    // Commits, contributors and changes are those under the directory.
+    let report = json(dir.path(), &["--git", "sub"]);
+    assert_eq!(report["git"]["commits"], 2, "{report}");
+    assert_eq!(report["git"]["changes"]["insertions"], 2, "{report}");
+    let report = json(dir.path(), &["--git", "sub", "--include", "*.rs"]);
+    assert_eq!(report["git"]["untracked_files"], 1, "{report}");
+
+    let text = text(dir.path(), &["--git"]);
+    let lines: Vec<_> = text.lines().collect();
+    let short = &head[..7];
+    assert_eq!(
+        lines[2..],
+        [
+            format!("Branch        {branch} at {short}"),
+            format!("History       2 commits by 2 contributors, the last on {day}"),
+            String::from("Changes       +3 -1 lines, 1 untracked file"),
+        ],
+        "{text}"
+    );
+
+    // A directory no commit has touched yet.
+    fs::create_dir(dir.path().join("quiet")).unwrap();
+    fs::write(dir.path().join("quiet/q.rs"), "fn q() {}\n").unwrap();
+    let report = json(dir.path(), &["--git", "quiet"]);
+    assert_eq!(report["git"]["commits"], 0, "{report}");
+    assert_eq!(report["git"]["last_commit"], Value::Null, "{report}");
+}
+
+#[test]
+fn git_tells_a_detached_head() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(dir.path(), 0);
+    assert_git_succeeded(&git(dir.path(), &["checkout", "--detach"], 0).unwrap());
+    let head = git_says(dir.path(), &["rev-parse", "HEAD"]);
+    let report = json(dir.path(), &["--git"]);
+    assert_eq!(report["git"]["branch"], Value::Null, "{report}");
+    assert_eq!(report["git"]["head"], head, "{report}");
+    assert!(text(dir.path(), &["--git"]).contains(&format!("detached at {}", &head[..7])));
+}
+
+#[test]
+fn git_and_activity_describe_an_empty_repository_without_a_warning() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\nfn a() {}\n"), ("b.rs", "\n")]) else {
+        return;
+    };
+    assert_git_succeeded(&git(dir.path(), &["add", "main.rs"], 0).unwrap());
+    let branch = git_says(dir.path(), &["symbolic-ref", "--short", "HEAD"]);
+    let args = ["-f", "json", "--git", "--activity", "--strict"];
+    let (report, stderr) = json_and_warnings(dir.path(), &args);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        report["git"],
+        serde_json::json!({
+            "branch": branch,
+            "head": null,
+            "shallow": false,
+            "commits": 0,
+            "contributors": 0,
+            "last_commit": null,
+            "changes": { "insertions": 2, "deletions": 0 },
+            "untracked_files": 1
+        })
+    );
+    assert_eq!(commits(&report, "weekly_commits"), vec![0; 24]);
+    assert!(text(dir.path(), &["--git"]).contains(&format!("{branch}, no commits yet")));
+}
+
+#[test]
+fn git_says_a_shallow_clone_is_one() {
+    let Some(origin) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(origin.path(), 2);
+    fs::write(origin.path().join("a.rs"), "fn a() {}\n").unwrap();
+    commit_all(origin.path(), 1);
+    let dir = TempDir::new().unwrap();
+    // A local clone ignores `--depth` unless told to clone as from afar.
+    let origin = origin.path().to_str().unwrap();
+    let clone = ["clone", "--no-local", "--depth", "1", origin, "clone"];
+    assert_git_succeeded(&git(dir.path(), &clone, 0).unwrap());
+
+    let clone = dir.path().join("clone");
+    let report = json(&clone, &["--git"]);
+    assert_eq!(report["git"]["shallow"], true, "{report}");
+    assert_eq!(report["git"]["commits"], 1, "{report}");
+    assert!(text(&clone, &["--git"]).contains(", shallow clone\n"));
+}
+
+#[test]
+fn activity_can_be_asked_for_with_any_breakdown() {
+    let Some(dir) = repository(&[("src/main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(dir.path(), 0);
+    let report = json(dir.path(), &["--activity"]);
+    assert_eq!(commits(&report, "weekly_commits")[23], 1);
+    assert!(report.get("total").is_none(), "{report}");
+    for args in [
+        &["--activity", "-l"][..],
+        &["--activity", "--group-by", "directory"],
+        &["--activity", "--group-by", "directory", "-l"],
+    ] {
+        let report = json(dir.path(), args);
+        assert_eq!(commits(&report, "weekly_commits")[23], 1, "{args:?}");
+    }
+
+    let text = text(dir.path(), &["--activity"]);
+    assert!(
+        text.lines().nth(2).unwrap().starts_with("Activity"),
+        "{text}"
+    );
+}
+
+#[test]
+fn git_problems_are_warnings() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    commit_all(dir.path(), 0);
+    let no_programs = dir.path().join("no-programs");
+    let run = |args: &[&str]| {
+        brx_cmd(dir.path())
+            .args(args)
+            .env("PATH", &no_programs)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--git", "--activity", "-l", "-f", "json"]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr, "brx: warning: .: git is not installed\n");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report.get("git").is_none(), "{report}");
+    assert!(report.get("activity").is_none(), "{report}");
+    assert_eq!(report["warnings"][0]["kind"], "git", "{report}");
+    assert_eq!(report["warnings"][0]["path"], ".", "{report}");
+    assert_eq!(names(&report), ["Rust"]);
+
+    for section in ["--git", "--activity"] {
+        let output = run(&[section, "--strict"]);
+        assert_eq!(output.status.code(), Some(3), "{section}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .starts_with("Rust")
+        );
+    }
+    // Nothing else asks git, so nothing else can warn about it.
+    let output = run(&["-l", "--strict"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+}
+
+#[test]
+fn git_warns_outside_a_repository() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
+    for section in ["--git", "--activity"] {
+        let (report, stderr) = json_and_warnings(dir.path(), &[section, "-l", "-f", "json"]);
+        assert_eq!(stderr, "brx: warning: .: not in a git repository\n");
+        assert_eq!(report["warnings"][0]["kind"], "git", "{report}");
+        assert!(report.get(&section[2..]).is_none(), "{report}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_warns_with_what_a_failing_git_said() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
+    let bin = fake_git("echo 'fatal: something broke' >&2; exit 128");
+    let output = brx_cmd(dir.path())
+        .args(["--git", "--activity"])
+        .env("PATH", bin.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.starts_with("brx: warning: .: git "), "{stderr}");
+    assert!(
+        stderr.ends_with(" failed: fatal: something broke\n"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_runs_only_when_something_asks_for_it() {
+    let dir = fixture(&[
+        ("main.rs", "fn main() {}\n"),
+        ("ws/repo/.git/HEAD", "ref: refs/heads/main\n"),
+        ("ws/repo/main.rs", "fn main() {}\n"),
+    ]);
+    let ran = dir.path().join("git-ran");
+    // The search path holds no other program, not even `touch`.
+    let bin = fake_git(&format!(": > '{}'; exit 1", ran.display()));
+    let runs_git = |args: &[&str]| {
+        let _ = fs::remove_file(&ran);
+        let output = brx_cmd(dir.path())
+            .args(args)
+            .env("PATH", bin.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        ran.exists()
+    };
+    assert!(!runs_git(&[]));
+    assert!(!runs_git(&["-l"]));
+    assert!(!runs_git(&["--projects", "--group-by", "directory", "-l"]));
+    assert!(runs_git(&["--activity"]));
+    assert!(runs_git(&["--git"]));
+    assert!(runs_git(&["--repos", "ws"]));
+}
+
+/// The projects of a report, each as its path, build tool and manifest.
+fn projects(report: &Value) -> Vec<(&str, &str, &str)> {
+    report["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|project| {
+            let field = |name: &str| project[name].as_str().unwrap();
+            (field("path"), field("build_tool"), field("manifest"))
+        })
+        .collect()
+}
+
+#[test]
+fn projects_name_the_manifest_behind_each_result() {
+    let dir = fixture(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/core\"]\n\n[workspace.package]\nlicense = \"MIT\"\n",
+        ),
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core\"\nlicense.workspace = true\n",
+        ),
+        ("crates/core/src/lib.rs", "pub fn a() {}\n"),
+        (
+            "web/package.json",
+            r#"{ "name": "site", "license": "ISC", "dependencies": { "next": "15", "react": "19" } }"#,
+        ),
+        ("web/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        (
+            "web/node_modules/left-pad/package.json",
+            r#"{ "name": "left-pad" }"#,
+        ),
+        ("infra/main.tf", "terraform {}\n"),
+        ("infra/vars.tf", "variable \"a\" {}\n"),
+        ("Dockerfile", "FROM scratch\n"),
+        ("compose.yaml", "services: {}\n"),
+        ("svc/go.mod", "module example.com/svc\n\ngo 1.23\n"),
+        ("ignored/package.json", r#"{ "name": "ignored" }"#),
+        (".gitignore", "ignored/\n"),
+    ]);
+    let report = json(dir.path(), &["--projects", "-l"]);
+    assert_eq!(
+        projects(&report),
+        [
+            (".", "Cargo", "Cargo.toml"),
+            (".", "Docker Compose", "compose.yaml"),
+            ("crates/core", "Cargo", "crates/core/Cargo.toml"),
+            ("infra", "Terraform", "infra/main.tf"),
+            ("svc", "Go", "svc/go.mod"),
+            ("web", "pnpm", "web/package.json"),
+        ],
+        "{report}"
+    );
+    let core = &report["projects"][2];
+    assert_eq!(core["name"], "core", "{report}");
+    assert_eq!(core["license"], "MIT", "{report}");
+    assert_eq!(core["evidence"]["license"], "Cargo.toml", "{report}");
+    let web = &report["projects"][5];
+    assert_eq!(web["ecosystem"], "npm", "{report}");
+    assert_eq!(web["framework"], "Next.js", "{report}");
+    assert_eq!(
+        web["evidence"]["build_tool"], "web/pnpm-lock.yaml",
+        "{report}"
+    );
+    assert_eq!(report["projects"][4]["name"], "example.com/svc", "{report}");
+
+    // Without -l, the evidence is left out; the totals are unchanged.
+    let plain = json(dir.path(), &["--projects"]);
+    assert!(plain["projects"][0].get("manifest").is_none(), "{plain}");
+    assert!(plain["projects"][0].get("evidence").is_none(), "{plain}");
+    let without = json(dir.path(), &["-l"]);
+    assert_eq!(report["total"], without["total"]);
+    assert!(without.get("projects").is_none(), "{without}");
+
+    let text = text(dir.path(), &["--projects", "--group-by", "directory"]);
+    assert!(text.contains("\n\nProjects  "), "{text}");
+    assert!(text.contains("  web          pnpm "), "{text}");
 }

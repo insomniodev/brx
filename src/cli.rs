@@ -10,15 +10,16 @@ use serde::Serialize;
 /// Rust callers can build one with `Args { path, ..Args::default() }`,
 /// which keeps compiling as options are added.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "brx", version, about)]
+// The doc comment's second paragraph is for rustdoc, not for `--help`.
+#[command(name = "brx", version, about, long_about = None)]
 pub struct Args {
-    /// Directory to scan.
+    /// Directory to scan, or with --repos the one that holds the
+    /// repositories.
     #[arg(default_value = ".")]
     pub path: PathBuf,
 
-    /// Add the details: each row's files and lines (bytes with --by bytes),
-    /// and recent git activity, in text; everything known, with totals, in
-    /// JSON.
+    /// Add the details: each row's files and lines (bytes with --unit bytes)
+    /// in text; everything known, with totals, in JSON.
     #[arg(short, long)]
     pub long: bool,
 
@@ -28,19 +29,20 @@ pub struct Args {
 
     /// What to measure shares in.
     #[arg(long, value_enum, default_value_t = Unit::Lines)]
-    pub by: Unit,
+    pub unit: Unit,
 
     /// Break the totals down by something other than language.
     #[arg(long, value_enum, value_name = "GROUP")]
     pub group_by: Option<GroupBy>,
 
-    /// How many directory levels below PATH a group reaches.
-    #[arg(long, value_name = "N", default_value_t = 1, value_parser = depth, requires = "group_by")]
-    pub depth: usize,
+    /// Break the totals down by directory, each group reaching N levels
+    /// below PATH: 1 with --group-by directory alone.
+    #[arg(long, value_name = "N", value_parser = depth)]
+    pub depth: Option<usize>,
 
-    /// Summarize each git working tree directly inside this directory.
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["path", "group_by"])]
-    pub repos: Option<PathBuf>,
+    /// Summarize each git working tree directly inside PATH instead.
+    #[arg(long, conflicts_with_all = ["group_by", "depth", "projects", "git", "activity"])]
+    pub repos: bool,
 
     /// Also scan hidden files and directories.
     #[arg(long)]
@@ -68,7 +70,21 @@ pub struct Args {
     #[arg(long)]
     pub all_languages: bool,
 
-    /// Exit with status 1, after printing, if any warning was printed.
+    /// Add the projects found from their manifests, such as Cargo.toml or
+    /// package.json.
+    #[arg(long)]
+    pub projects: bool,
+
+    /// Add what git says about the repository: branch, commits,
+    /// contributors and changes since the last commit.
+    #[arg(long)]
+    pub git: bool,
+
+    /// Add recent git activity: the commits of the last days or weeks.
+    #[arg(long)]
+    pub activity: bool,
+
+    /// Exit with status 3, after printing, if any warning was printed.
     #[arg(long)]
     pub strict: bool,
 }
@@ -79,16 +95,19 @@ impl Default for Args {
             path: PathBuf::from("."),
             long: false,
             format: Format::Text,
-            by: Unit::Lines,
+            unit: Unit::Lines,
             group_by: None,
-            depth: 1,
-            repos: None,
+            depth: None,
+            repos: false,
             hidden: false,
             no_ignore: false,
             include: Vec::new(),
             exclude: Vec::new(),
             language: Vec::new(),
             all_languages: false,
+            projects: false,
+            git: false,
+            activity: false,
             strict: false,
         }
     }
@@ -99,12 +118,8 @@ impl Default for Args {
 pub enum Format {
     /// Each share, with a bar, one per line.
     Text,
-    /// JSON in the shape of brx 0.1 for the reports it had, and in the
-    /// versioned shape otherwise.
+    /// JSON that names its schema version, report and unit.
     Json,
-    /// Versioned JSON, which names its schema, report and unit.
-    #[value(name = "json-v1")]
-    JsonV1,
 }
 
 /// What a share is a share of.
@@ -123,7 +138,8 @@ pub enum Unit {
 /// What a report can break the totals down by, besides language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GroupBy {
-    /// The directories under PATH, down to --depth levels.
+    /// The directories under PATH, one level deep unless --depth says
+    /// otherwise.
     Directory,
 }
 
@@ -153,6 +169,16 @@ mod tests {
     #[test]
     fn the_definition_is_consistent() {
         Args::command().debug_assert();
+    }
+
+    #[test]
+    fn help_leaves_out_what_is_for_rust_callers() {
+        let mut command = Args::command();
+        for help in [command.render_help(), command.render_long_help()] {
+            let help = help.to_string();
+            assert!(help.starts_with("Print the programming language"), "{help}");
+            assert!(!help.contains("Args"), "{help}");
+        }
     }
 
     #[test]

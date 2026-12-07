@@ -12,8 +12,9 @@ use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, Wal
 use serde::{Serialize, Serializer};
 
 use crate::Error;
-use crate::classify::{self, Attributes, Skip};
+use crate::classify::{self, Attributes, Overrides, Skip};
 use crate::language::{self, Language};
+use crate::project;
 
 /// How many bytes from the start of a file classification and detection see.
 const SAMPLE_LEN: usize = 8 * 1024;
@@ -113,6 +114,8 @@ pub enum WarningKind {
     IgnoreRule,
     /// A `.gitattributes` file could not be read or parsed.
     Attributes,
+    /// Git could not say what was asked of it.
+    Git,
     /// The walk met another problem, such as a symbolic link loop.
     Other,
 }
@@ -208,6 +211,10 @@ pub struct Scan {
     pub skipped: Skipped,
     /// Problems met along the way, sorted so they print the same every run.
     pub warnings: Vec<Warning>,
+    /// Files that may show a project, such as manifests, lock files and
+    /// license files, outside vendored directories: relative to the root,
+    /// sorted and each once.
+    pub project_files: Vec<PathBuf>,
 }
 
 /// Walk `root` on several threads as `options` say, skipping `.git`
@@ -310,6 +317,7 @@ struct Tally {
     unrecognized: u64,
     skipped: Skipped,
     warnings: Vec<Warning>,
+    project_files: Vec<PathBuf>,
 }
 
 impl Tally {
@@ -329,6 +337,12 @@ impl Tally {
         }
         let path = entry.path();
         let relative = path.strip_prefix(context.root).unwrap_or(path);
+        // Dependencies bring manifests of their own, which are not projects.
+        if project::is_project_file(entry.file_name())
+            && !is_vendored(relative, &context.attributes.lookup(path))
+        {
+            self.project_files.push(relative.to_path_buf());
+        }
         match measure(path, relative, &context.attributes) {
             Ok(Outcome::Counted(language, code, stats)) => {
                 let group = group(relative, context.depth);
@@ -359,12 +373,15 @@ impl Tally {
         self.unrecognized += other.unrecognized;
         self.skipped.merge(other.skipped);
         self.warnings.extend(other.warnings);
+        self.project_files.extend(other.project_files);
     }
 
     /// Consume the finished tally and turn it into the public result.
     fn into_scan(mut self) -> Scan {
         // Threads finish in any order; sort so results print the same every run.
         self.warnings.sort();
+        self.project_files.sort();
+        self.project_files.dedup();
         let mut counts: Vec<_> = self
             .totals
             .into_iter()
@@ -384,6 +401,7 @@ impl Tally {
             unrecognized: self.unrecognized,
             skipped: self.skipped,
             warnings: self.warnings,
+            project_files: self.project_files,
         }
     }
 }
@@ -457,10 +475,7 @@ impl Drop for Visitor<'_> {
 /// give it a language is opened, and only one sample of it is inspected.
 fn measure(path: &Path, relative: &Path, attributes: &Attributes) -> io::Result<Outcome> {
     let overrides = attributes.lookup(path);
-    if overrides
-        .vendored
-        .unwrap_or_else(|| classify::is_vendored(relative))
-    {
+    if is_vendored(relative, &overrides) {
         return Ok(Outcome::Skipped(Skip::Vendored));
     }
     if overrides.documentation == Some(true) {
@@ -502,6 +517,14 @@ fn measure(path: &Path, relative: &Path, attributes: &Attributes) -> io::Result<
         bytes,
     };
     Ok(Outcome::Counted(language, code, stats))
+}
+
+/// Whether the file `relative` to the root is vendored: as its
+/// `.gitattributes` `overrides` say, else by its directories.
+fn is_vendored(relative: &Path, overrides: &Overrides) -> bool {
+    overrides
+        .vendored
+        .unwrap_or_else(|| classify::is_vendored(relative))
 }
 
 /// Fill `reader`'s buffer, without consuming it, retrying an interrupted read.
@@ -616,6 +639,63 @@ mod tests {
         );
         assert_eq!(scan.unrecognized, 3);
         assert_eq!(scan.skipped.binary, 2);
+    }
+
+    #[test]
+    fn project_files_come_out_sorted_and_once_whatever_order_threads_merged_in() {
+        let mut tally = Tally::default();
+        tally
+            .project_files
+            .extend([PathBuf::from("b/go.mod"), PathBuf::from("Cargo.toml")]);
+        let mut second = Tally::default();
+        second
+            .project_files
+            .extend([PathBuf::from("a/pom.xml"), PathBuf::from("b/go.mod")]);
+        tally.merge(second);
+        assert_eq!(
+            tally.into_scan().project_files,
+            ["Cargo.toml", "a/pom.xml", "b/go.mod"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn collects_project_files_outside_vendored_directories() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let files = [
+            ("Cargo.toml", "[package]\n"),
+            ("LICENSE", "x\n"),
+            ("web/package.json", "{}\n"),
+            ("web/yarn.lock", "\n"),
+            ("web/node_modules/x/package.json", "{}\n"),
+            ("vendor/go.mod", "module v\n"),
+            ("kept/vendor/pom.xml", "<project/>\n"),
+            ("gen/main.tf", "\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            (
+                ".gitattributes",
+                "kept/vendor/** -linguist-vendored\ngen/** linguist-vendored\n",
+            ),
+        ];
+        for (path, contents) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let scan = scan(dir.path(), &ScanOptions::default()).unwrap();
+        assert_eq!(
+            scan.project_files,
+            [
+                "Cargo.toml",
+                "LICENSE",
+                "kept/vendor/pom.xml",
+                "web/package.json",
+                "web/yarn.lock"
+            ]
+            .map(PathBuf::from)
+        );
+        // Collecting them leaves the counts alone.
+        let tomls = scan.counts.iter().filter(|c| c.language.name == "TOML");
+        assert_eq!(tomls.map(|c| c.stats.files).sum::<u64>(), 1);
     }
 
     #[test]

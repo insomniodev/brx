@@ -20,7 +20,7 @@ Only code is counted by default: programming and markup languages. Data
 and prose, such as JSON or Markdown, are recognized and left out unless you
 ask for them. A language's share is its share of the physical lines in the
 counted files, blank lines and comments included, or of their bytes or
-files with [`--by`](#usage).
+files with [`--unit`](#usage).
 
 ### Recognizing a language
 
@@ -111,27 +111,45 @@ cargo install --path .
 
 ```
 brx [OPTIONS] [PATH]
-brx [OPTIONS] --repos PATH
 ```
 
 | Option | Effect |
 | --- | --- |
 | `-l`, `--long` | Adds the details, as described below. |
-| `-f`, `--format text\|json\|json-v1` | Prints text, the default, or [JSON](#json). |
-| `--by lines\|bytes\|files` | Measures shares in lines, the default, bytes or files. Rows are ranked by it, ties in name order. |
-| `--group-by directory`, `--depth N` | Breaks the totals down [by directory](#by-directory). |
-| `--repos PATH` | Summarizes [each repository](#repositories) in `PATH`. |
+| `-f`, `--format text\|json` | Prints text, the default, or [JSON](#json). |
+| `--unit lines\|bytes\|files` | Measures shares in lines, the default, bytes or files. Rows are ranked by it, ties in name order. |
+| `--group-by directory`, `--depth N` | Break the totals down [by directory](#by-directory); either one is enough. |
+| `--repos` | Summarizes [each repository](#repositories) in `PATH` instead. |
 | `--hidden`, `--no-ignore`, `--include GLOB`, `--exclude GLOB` | Change which [files are chosen](#choosing-files). |
 | `--language NAME` | Covers only the languages named, whatever their kind. Repeatable; names ignore case. |
 | `--all-languages` | Covers data and prose too. Ignored with `--language`. |
+| `--projects` | Adds the [projects](#projects) found from their manifests. |
+| `--git` | Adds what [git](#git) says about the repository. |
+| `--activity` | Adds the recent [activity](#activity). |
 | `--strict` | Fails the run once the report is written if a [warning](#warnings-and-exit-status) was printed. |
 
 By default `brx` prints each language's share. `-l` adds the details: in
-text, each row's files and lines, or bytes with `--by bytes`, after its
-bar, and then the directory's [recent activity](#activity).
+text, each row's files and lines, or bytes with `--unit bytes`, after its
+bar. `--activity`, `--git` and `--projects` add their sections after the
+shares, with or without `-l`:
 
 ```
-$ brx -l
+$ brx --git --projects
+Rust         62.0%  ██████████████▉
+TypeScript   30.5%  ███████▍
+CSS           6.5%  █▌
+Shell         1.0%  ▎
+
+Branch              main at 1a2b3c4
+History             1,204 commits by 12 contributors, the last on 2026-12-06
+Changes             +120 -30 lines, 3 untracked files
+
+Projects            .    Cargo           MIT  brx
+                    web  pnpm   Next.js  MIT  site
+```
+
+```
+$ brx -l --activity
 Rust         62.0%  ██████████████▉           14 files  1,240 lines
 TypeScript   30.5%  ███████▍                   9 files    610 lines
 CSS           6.5%  █▌                         3 files    130 lines
@@ -143,15 +161,18 @@ Activity            ▂▁··▃▅▂·▁▁▂▄█▆▃▁··▂▃▁�
 On a terminal, text keeps each line within its width. When a line would
 wrap, `brx` leaves out each row's counts, and the commit total after the
 activity. If that is not enough, it narrows the bars, down to 8 cells, and
-the activity with them, which then shows only the latest days or weeks. A
-[repository overview](#repositories) leaves out the dates instead. A line
-still wraps when the names alone are too wide. Output to a pipe or a file
-is never trimmed, nor is JSON.
+the activity with them, which then shows only the latest days or weeks.
+The git and project sections start nearer the left edge rather than under
+the bars, and the projects leave out names, then licenses, then
+frameworks. A [repository overview](#repositories) leaves out the dates
+instead. A line still wraps when the names alone are too wide. Output to a
+pipe or a file is never trimmed, nor is JSON.
 
 ### By directory
 
-`--group-by directory` ranks the directories below `PATH`, `--depth`
-levels deep, 1 unless you say otherwise. A file deeper down counts toward
+`--group-by directory` ranks the directories below `PATH`, one level deep.
+`--depth N` ranks them `N` levels deep, with or without `--group-by
+directory`. A file deeper down counts toward
 the directory it is in at that depth, and a file directly in `PATH`, or in
 a directory not that deep, toward the deepest one it has, `.` for `PATH`
 itself. Paths are written with `/`. The directories' totals add up to the
@@ -165,10 +186,10 @@ web   20.0%  ████▊                     1 file   1 line
 
 ### Repositories
 
-`--repos PATH` scans each git working tree directly inside `PATH`: each
+`--repos` scans each git working tree directly inside `PATH`: each
 subdirectory with a `.git` directory, or the `.git` file of a linked
 worktree. It prints one line per repository, sorted by name: its leading
-language, its total in the `--by` unit and the UTC day of its last commit,
+language, its total in the `--unit` unit and the UTC day of its last commit,
 left empty when git knows none.
 
 ```
@@ -182,15 +203,54 @@ Each line agrees with scanning that repository alone with the same
 options. Repositories are scanned one after another, each scan using every
 core. One that cannot be read is a warning, and the others are still
 listed. `-l` adds, in JSON only, each repository's totals and languages.
+An overview has no breakdown by directory and none of the `--activity`,
+`--git` and `--projects` sections, so `--repos` cannot be combined with
+those options.
+
+### Projects
+
+`--projects` lists the projects in the files the scan
+[chooses](#choosing-files), as their manifests and lock files show them.
+Each project has its directory, the build tool, and its framework, license
+and name when there is evidence for them. Under `-l`, JSON also gives its
+`manifest`, the file that identifies it, and its `evidence`: the file each
+fact comes from. Projects are sorted by path, then by ecosystem. A
+directory has at most one project per ecosystem. `brx` only reads these
+files and never runs anything; it reads at most 1 MiB of each. Files in
+[vendored](#classification) directories are never used, so
+`node_modules/*/package.json` is not a project. Neither is the
+`.terraform` module cache. A manifest that cannot be read or parsed still
+shows its project, with only its build tool known.
+
+| Ecosystem | Found by | Build tool | Name, license and framework |
+| --- | --- | --- | --- |
+| `cargo` | `Cargo.toml` | Cargo | `[package]` `name` and `license`. `license.workspace = true` takes the nearest workspace's `[workspace.package]` license, and `license-file` is identified by its text. The first of Tauri, Leptos, Dioxus, Yew, Bevy, Axum, Actix Web, Rocket, Warp, Poem or Tide in `[dependencies]`, renamed or not. |
+| `go` | `go.mod` | Go | The `module` path. The first of Gin, Echo, Fiber, chi, Gorilla, Beego or Cobra that is `require`d. |
+| `npm` | `package.json` | The `packageManager` field, else the nearest lock file in this or a parent directory (`package-lock.json` or `npm-shrinkwrap.json`: npm, `yarn.lock`: Yarn, `pnpm-lock.yaml`: pnpm, `bun.lock` or `bun.lockb`: Bun), else npm | `name` and `license`. From `dependencies` and `devDependencies`, the first of Next.js, Nuxt, SvelteKit, Astro, Remix, Gatsby, Angular, NestJS, Electron, React Native, Solid, Svelte, Vue, Preact, React, Express, Fastify, Koa, Hono, Lit or Ember. |
+| `python` | The first of `pyproject.toml`, `setup.cfg`, `setup.py`, `Pipfile` or `requirements.txt` in a directory | A lock file (`poetry.lock`, `uv.lock`, `pdm.lock`, `Pipfile.lock`), else `[build-system]`'s `build-backend`, else a `[tool.poetry]`, `[tool.uv]`, `[tool.pdm]` or `[tool.hatch]` table, else Pipenv for a `Pipfile`, pip for `requirements.txt`, setuptools otherwise | `[project]`, `[tool.poetry]` or `setup.cfg`'s `[metadata]` name and license. The most specific of Django, FastAPI, Flask, Litestar, Starlette, Tornado, aiohttp or Streamlit among the dependencies of `pyproject.toml`, `Pipfile` or `requirements.txt`. |
+| `docker` | `Dockerfile`, `Containerfile`, `Dockerfile.*`, `*.Dockerfile`, `compose.yaml`, `docker-compose.yml` and their `.yml`/`.yaml` twins | Docker Compose when there is a Compose file, which is then the manifest, else Docker | The Compose file's `name`. |
+| `terraform` | `*.tf` and `*.tf.json` files, `main.tf` first | Terraform | |
+| `maven` | `pom.xml` | Maven | The project's own `artifactId`, the first license `name`, and Spring Boot, Quarkus or Micronaut by the `groupId` of the parent, a dependency or an imported BOM. |
+
+A license that no manifest gives comes from license files: `LICENSE`,
+`LICENCE`, `COPYING` or `UNLICENSE` in any case, alone or with an extension
+such as `.md` or `.txt`, or a suffix such as `LICENSE-MIT`. They count in
+the project's directory, or else in the nearest directory above it within
+the scanned one. Only a full license text counts, never a notice that names
+one. The texts recognized are MIT, Apache-2.0, GPL-2.0, GPL-3.0, LGPL-2.1,
+LGPL-3.0, AGPL-3.0, MPL-2.0, BSD-2-Clause, BSD-3-Clause, ISC and
+Unlicense. When a directory's license files do not all show the same one,
+as with a `LICENSE-MIT` and `LICENSE-APACHE` pair, there is no license.
+Manifests' values are given as written.
 
 ### JSON
 
-`-f json-v1` prints a versioned document that names its `schema_version`,
+`-f json` prints a document that names its `schema_version`,
 currently 1, its `report` (`languages`, `directories` or `repositories`)
 and its `unit`, which percentages and totals are in:
 
 ```
-$ brx -f json-v1 --by bytes -l
+$ brx -f json --unit bytes -l
 {
   "schema_version": 1,
   "report": "languages",
@@ -229,53 +289,39 @@ $ brx -f json-v1 --by bytes -l
 }
 ```
 
-Without `-l`, each row holds only its `name` and `percent`. A `directories`
+Without `-l`, each row holds only its `name` and `percent`. Either report
+adds the sections asked for: `activity`, as described
+[below](#activity), `git`, an object with the fields of
+[`--git`](#git), and `projects`, a list of objects with the fields of
+[`--projects`](#projects). A `directories`
 report adds `depth`, and lists `directories`, each with its `path`,
 `percent` and, under `-l`, its totals and its own `languages`. A
 `repositories` report lists `repositories`, each with its `path`,
 `language`, `total` and `last_commit`, `null` when unknown. Under `-l` it
 adds each one's totals and `languages`, and the `warnings`. Each warning
 has the `path` it is about, or `null`, its `kind` (`unreadable`,
-`ignore_rule`, `attributes` or `other`) and its `message`, sorted by path.
+`ignore_rule`, `attributes`, `git` or `other`) and its `message`, sorted
+by path.
 Fields added in later versions of schema 1 appear alongside these.
-
-`-f json` prints the shape of brx 0.1 for the reports brx 0.1 could make,
-by language in lines: the rows, and under `-l` the `total`,
-`unrecognized_files` and [`activity`](#activity). Any other report is
-written as with `-f json-v1`.
-
-```
-$ brx -f json
-{
-  "languages": [
-    {
-      "name": "Rust",
-      "percent": 80.0
-    },
-    {
-      "name": "CSS",
-      "percent": 20.0
-    }
-  ]
-}
-```
 
 ## Warnings and exit status
 
 A file or directory that cannot be read, an ignore rule that cannot be
-parsed, or a `.gitattributes` file that cannot be read or parsed is
-reported on stderr as a `brx: warning:` line. The rest is still counted,
+parsed, a `.gitattributes` file that cannot be read or parsed, or a
+[git problem](#git) with `--git` or `--activity` is reported on stderr as
+a `brx: warning:` line. The rest is still counted,
 and the exit status stays 0, unless you pass `--strict`: then the report
-is still written in full, and `brx` exits with status 1 after it.
+is still written in full, and `brx` exits with status 3 after it.
 
-`brx` also fails, with exit status 1, when `PATH` is not a directory it can
-read, a glob does not parse, or the output cannot be written, and with
-status 2 when the options are not valid.
+`brx` fails with exit status 1 when `PATH` is not a directory it can read,
+a glob does not parse, or the output cannot be written, and with status 2
+when the options are not valid. Status 3 therefore always comes with a
+whole report.
 
 ## Activity
 
-Inside a git repository, the details of a breakdown by language end with
-the commits that changed anything under the scanned directory, counted on
+`--activity` adds the commits that changed anything under the scanned
+directory to a breakdown by language or by directory. They are counted on
 two scales, oldest first: `daily_commits` for each of the last 24 days and
 `weekly_commits` for each of the last 24 weeks. A day is 24 hours and a
 week seven days, counted back from the moment of the scan, so the last of
@@ -291,23 +337,84 @@ empty.
 Activity            ··············▃·····▁▅██  21 commits in the last 24 days
 ```
 
-`brx` asks the `git` program for this, and for the last commits of a
-[repository overview](#repositories). The activity is left out, without a
-warning, when `git` is not installed, the directory is not in a repository
-that has commits, or `git` fails to read it.
+[Git](#git) provides this. A repository that has no commits yet counts
+none. When git cannot answer, the activity is left out and `brx`
+[warns](#git).
 
 The counts have limits:
 
 - Only the history of the checked-out branch counts, so a shallow clone
   shows less.
 - A squashed branch is one commit.
-- A commit dated out of order with its history can be missed.
+- A commit dated out of order with its history can be missed. Git stops
+  reading history at the first commit older than 24 weeks, so a newer
+  commit behind it is never reached. Git 2.37's `--since-as-filter` would
+  find such commits, but it reads the whole history: 20 to 100 times
+  slower on a history of 300,000 commits.
+
+## Git
+
+`--git` adds what git says about the repository around the scanned
+directory:
+
+| Field | What it is |
+| --- | --- |
+| `branch` | The checked-out branch, or `null` when HEAD is detached. |
+| `head` | The full id of the commit HEAD points at, or `null` before the first commit. |
+| `shallow` | Whether the repository is a shallow clone, whose history stops early. |
+| `commits` | The commits reachable from HEAD that changed anything under the directory. |
+| `contributors` | Their distinct authors, by name and email after `.mailmap`. |
+| `last_commit` | The UTC day, `YYYY-MM-DD`, of the latest of them, or `null`. |
+| `changes` | The `insertions` and `deletions` of tracked files under the directory against HEAD, staged or not, or against nothing before the first commit. Binary files count no lines. |
+| `untracked_files` | The files under the directory that git neither tracks nor ignores. |
+
+Text shows them on three lines, with HEAD's first seven characters. In a
+repository that has no commits yet, the branch is named and there are no
+commits. Counting commits and contributors reads the whole history of the
+directory, which takes seconds on a large repository, so only `--git`
+asks for them.
+
+`brx` runs the `git` program only for `--git`, `--activity` and the last
+commits of a [repository overview](#repositories). It removes any environment variable that would
+point git at another repository. It sets `LC_ALL=C` so that it can read
+git's errors, and `GIT_OPTIONAL_LOCKS=0`, which `--no-optional-locks` would
+also set. The commands it runs only read, and none of them refreshes or
+writes the index:
+
+| For | Command, run in the directory |
+| --- | --- |
+| The repository, and with `--git` whether it is shallow | `git rev-parse --is-inside-work-tree`, with `--git-path shallow` |
+| HEAD | `git rev-parse --verify --quiet HEAD` |
+| The branch | `git symbolic-ref --quiet --short HEAD` |
+| The last commit | `git log -1 --format=%ct -- .` |
+| Commits and contributors | `git shortlog -sne HEAD -- .` |
+| Changes | `git diff-index --numstat -z HEAD -- .` |
+| Changes before the first commit, against the empty tree | `git hash-object -t tree --stdin`, given no input, then `git diff-index` with that tree |
+| Untracked files | `git ls-files --others --exclude-standard -z -- .` |
+| Activity | `git log --format=%ct --since=@TIME -- .` |
+| A repository's last commit in an overview | `git --git-dir=.git rev-parse --verify --quiet HEAD`, then `git --git-dir=.git log -1 --format=%ct` |
+
+Any git from 2.5 on will do. A git older than 2.15 does not know
+`GIT_OPTIONAL_LOCKS` and ignores it rather than failing, which changes
+nothing, as the commands above never write.
+
+When `--git` or `--activity` cannot get an answer, `brx` prints a warning
+of kind `git` that says why:
+
+- `git is not installed`: the `git` program could not be started.
+- `not in a git repository`: the directory is not inside a working tree,
+  or is inside a `.git` directory.
+- `git COMMAND failed: MESSAGE`: anything else, with the first line of
+  git's error, such as a repository with dubious ownership or a corrupt
+  one.
 
 ## Use it from Rust
 
 `brx::analyze` scans a directory with `brx::ScanOptions` and returns its
 totals by directory group and language, the skipped and unrecognized
-files, and the warnings. `brx::run` does everything the binary does; build
+files, and the warnings. `brx::projects` finds the projects among the files
+that scan chose. `brx::git_summary` and `brx::git_activity` ask git about
+a directory, and say which problem stopped them. `brx::run` does everything the binary does; build
 its `Args` with `Args { path, ..Args::default() }` so that options added
 later do not break your code.
 

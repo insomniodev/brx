@@ -9,6 +9,10 @@ use brx::{Args, Error};
 use clap::Parser;
 use terminal_size::{Width, terminal_size_of};
 
+/// The exit status of a `--strict` run that wrote its report and printed
+/// warnings: neither a failure, 1, nor invalid options, 2.
+const INCOMPLETE: u8 = 3;
+
 fn main() -> ExitCode {
     let args = Args::parse();
     // Only stdout's own terminal counts: piped output is not trimmed.
@@ -24,7 +28,12 @@ fn main() -> ExitCode {
             }
             // Best effort: `eprintln!` would panic if stderr itself is broken.
             let _ = writeln!(io::stderr(), "{message}");
-            ExitCode::FAILURE
+            match error {
+                // The report was written in full, which a caller can tell
+                // from a run that failed to produce one.
+                Error::Incomplete(_) => ExitCode::from(INCOMPLETE),
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }

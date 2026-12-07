@@ -1,40 +1,18 @@
-//! Printing reports as JSON, in the shape of brx 0.1 or the versioned one.
+//! Printing reports as JSON, in a shape that names its version.
 
 use std::io::{self, Write};
 
 use serde::Serialize;
 
-use super::{Breakdown, GroupRow, Report, RepositoryRow, Row, Summary, Workspace};
+use super::{Breakdown, GroupRow, ProjectRow, Report, RepositoryRow, Row, Summary, Workspace};
 use crate::cli::Unit;
-use crate::git::Activity;
-use crate::scan::{Stats, Warning};
+use crate::git::{Activity, GitSummary};
+use crate::scan::Warning;
 
-/// The version of the versioned shape `brx` writes.
+/// The version of the shape `brx` writes.
 const SCHEMA_VERSION: u32 = 1;
 
-/// A report in the shape of brx 0.1, which only knew languages by lines.
-#[derive(Serialize)]
-struct Legacy<'r> {
-    /// The languages.
-    languages: &'r [Row],
-    /// What a detailed report adds, written after `languages`.
-    #[serde(flatten)]
-    detail: Option<LegacySummary<'r>>,
-}
-
-/// What a detailed report adds in the shape of brx 0.1.
-#[derive(Serialize)]
-struct LegacySummary<'r> {
-    /// Totals across the languages.
-    total: Stats,
-    /// Files that matched no known language.
-    unrecognized_files: u64,
-    /// Recent work on the directory, when git can tell.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    activity: Option<&'r Activity>,
-}
-
-/// What every versioned document starts with.
+/// What every document starts with.
 #[derive(Serialize)]
 struct Header {
     /// The version of the shape.
@@ -46,9 +24,9 @@ struct Header {
     unit: Unit,
 }
 
-/// A breakdown in the versioned shape.
+/// A breakdown by language or directory.
 #[derive(Serialize)]
-struct Versioned<'r> {
+struct Document<'r> {
     /// What it is and what it measures.
     #[serde(flatten)]
     header: Header,
@@ -61,14 +39,23 @@ struct Versioned<'r> {
     /// The directories, for a breakdown by directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     directories: Option<&'r [GroupRow]>,
+    /// Recent work on the directory, when asked for and git can tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<&'r Activity>,
+    /// What git says about the repository, when asked for and git can tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<&'r GitSummary>,
+    /// The projects found, when asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projects: Option<&'r [ProjectRow]>,
     /// What a detailed report adds, written last.
     #[serde(flatten)]
     detail: Option<&'r Summary>,
 }
 
-/// A workspace overview in the versioned shape.
+/// A workspace overview.
 #[derive(Serialize)]
-struct VersionedWorkspace<'w> {
+struct WorkspaceDocument<'w> {
     /// What it is and what it measures.
     #[serde(flatten)]
     header: Header,
@@ -79,41 +66,30 @@ struct VersionedWorkspace<'w> {
     warnings: Option<&'w [Warning]>,
 }
 
-/// Print the report as pretty JSON: in the shape of brx 0.1 when `legacy`
-/// is asked for and the report is one brx 0.1 could make, a breakdown by
-/// language in lines, and in the versioned shape otherwise.
-pub fn write_json(report: &Report, legacy: bool, out: &mut impl Write) -> io::Result<()> {
-    match (&report.breakdown, report.unit) {
-        (Breakdown::Languages(languages), Unit::Lines) if legacy => {
-            let detail = report.detail.as_ref().map(|summary| LegacySummary {
-                total: summary.total,
-                unrecognized_files: summary.unrecognized_files,
-                activity: summary.activity.as_ref(),
-            });
-            write(&Legacy { languages, detail }, out)
+/// Print the report as pretty JSON.
+pub fn write_json(report: &Report, out: &mut impl Write) -> io::Result<()> {
+    let (kind, depth, languages, directories) = match &report.breakdown {
+        Breakdown::Languages(rows) => ("languages", None, Some(&rows[..]), None),
+        Breakdown::Directories { depth, rows } => {
+            ("directories", Some(*depth), None, Some(&rows[..]))
         }
-        (breakdown, unit) => {
-            let (kind, depth, languages, directories) = match breakdown {
-                Breakdown::Languages(rows) => ("languages", None, Some(&rows[..]), None),
-                Breakdown::Directories { depth, rows } => {
-                    ("directories", Some(*depth), None, Some(&rows[..]))
-                }
-            };
-            let document = Versioned {
-                header: header(kind, unit),
-                depth,
-                languages,
-                directories,
-                detail: report.detail.as_ref(),
-            };
-            write(&document, out)
-        }
-    }
+    };
+    let document = Document {
+        header: header(kind, report.unit),
+        depth,
+        languages,
+        directories,
+        activity: report.activity.as_ref(),
+        git: report.git.as_ref(),
+        projects: report.projects.as_deref(),
+        detail: report.detail.as_ref(),
+    };
+    write(&document, out)
 }
 
-/// Print the workspace overview as pretty JSON in the versioned shape.
+/// Print the workspace overview as pretty JSON.
 pub fn write_workspace_json(workspace: &Workspace, out: &mut impl Write) -> io::Result<()> {
-    let document = VersionedWorkspace {
+    let document = WorkspaceDocument {
         header: header("repositories", workspace.unit),
         repositories: &workspace.repositories,
         warnings: workspace.warnings.as_deref(),
@@ -121,7 +97,7 @@ pub fn write_workspace_json(workspace: &Workspace, out: &mut impl Write) -> io::
     write(&document, out)
 }
 
-/// The start of a versioned document reporting on `report` in `unit`.
+/// The start of a document reporting on `report` in `unit`.
 fn header(report: &'static str, unit: Unit) -> Header {
     Header {
         schema_version: SCHEMA_VERSION,
@@ -141,9 +117,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::git::Changes;
     use crate::language;
+    use crate::project::{Ecosystem, Fact, Project};
     use crate::report::Selection;
-    use crate::scan::{Count, Scan};
+    use crate::scan::{Count, Scan, Stats};
 
     /// A scan of one Rust file of three lines and one HTML file of one, and
     /// two unrecognized files.
@@ -175,68 +153,14 @@ mod tests {
         }
     }
 
-    fn json(report: &Report, legacy: bool) -> Value {
+    fn json(report: &Report) -> Value {
         let mut out = Vec::new();
-        write_json(report, legacy, &mut out).unwrap();
+        write_json(report, &mut out).unwrap();
         serde_json::from_slice(&out).unwrap()
     }
 
     #[test]
-    fn legacy_json_keeps_the_shape_of_brx_0_1() {
-        let plain = Report::languages(&scan(), &by(Unit::Lines), false);
-        assert_eq!(
-            json(&plain, true),
-            json!({
-                "languages": [
-                    { "name": "Rust", "percent": 75.0 },
-                    { "name": "HTML", "percent": 25.0 }
-                ]
-            })
-        );
-        let detailed = Report::languages(&scan(), &by(Unit::Lines), true);
-        assert_eq!(
-            json(&detailed, true),
-            json!({
-                "languages": [
-                    {
-                        "name": "Rust",
-                        "percent": 75.0,
-                        "kind": "programming",
-                        "files": 1,
-                        "lines": 3,
-                        "bytes": 30
-                    },
-                    {
-                        "name": "HTML",
-                        "percent": 25.0,
-                        "kind": "markup",
-                        "files": 1,
-                        "lines": 1,
-                        "bytes": 10
-                    }
-                ],
-                "total": { "files": 2, "lines": 4, "bytes": 40 },
-                "unrecognized_files": 2
-            })
-        );
-    }
-
-    #[test]
-    fn legacy_json_writes_activity_only_when_known() {
-        let mut report = Report::languages(&scan(), &by(Unit::Lines), true);
-        assert!(json(&report, true).get("activity").is_none());
-        report.detail.as_mut().unwrap().activity = Some(Activity {
-            daily_commits: vec![1, 0],
-            weekly_commits: vec![0, 2],
-        });
-        assert_eq!(
-            json(&report, true)["activity"],
-            json!({ "daily_commits": [1, 0], "weekly_commits": [0, 2] })
-        );
-    }
-
-    #[test]
-    fn versioned_json_names_its_schema_report_and_unit() {
+    fn json_names_its_schema_report_and_unit() {
         let plain = Report::languages(&scan(), &by(Unit::Files), false);
         let expected = json!({
             "schema_version": 1,
@@ -247,13 +171,21 @@ mod tests {
                 { "name": "Rust", "percent": 50.0 }
             ]
         });
-        assert_eq!(json(&plain, false), expected);
-        // Legacy is only for what brx 0.1 could make.
-        assert_eq!(json(&plain, true), expected);
+        assert_eq!(json(&plain), expected);
 
         let detailed = Report::languages(&scan(), &by(Unit::Lines), true);
-        let detailed = json(&detailed, false);
+        let detailed = json(&detailed);
         assert_eq!(detailed["unit"], "lines");
+        assert_eq!(
+            detailed["languages"],
+            json!([
+                { "name": "Rust", "percent": 75.0, "kind": "programming",
+                  "files": 1, "lines": 3, "bytes": 30 },
+                { "name": "HTML", "percent": 25.0, "kind": "markup",
+                  "files": 1, "lines": 1, "bytes": 10 }
+            ])
+        );
+        assert_eq!(detailed["unrecognized_files"], 2);
         assert_eq!(
             detailed["total"],
             json!({ "files": 2, "lines": 4, "bytes": 40 })
@@ -266,9 +198,9 @@ mod tests {
     }
 
     #[test]
-    fn versioned_json_writes_directories_with_their_depth() {
+    fn json_writes_directories_with_their_depth() {
         let report = Report::directories(&scan(), &by(Unit::Lines), 2, true);
-        let document = json(&report, true);
+        let document = json(&report);
         assert_eq!(document["report"], "directories");
         assert_eq!(document["depth"], 2);
         assert!(document.get("languages").is_none(), "{document}");
@@ -287,6 +219,91 @@ mod tests {
                       "files": 1, "lines": 1, "bytes": 10 }
                 ]
             }])
+        );
+    }
+
+    /// A Cargo project at the root, its license from a license file.
+    fn project() -> Project {
+        let fact = |value: &str, evidence: &str| Fact {
+            value: value.to_owned(),
+            evidence: evidence.to_owned(),
+        };
+        Project {
+            path: String::from("."),
+            ecosystem: Ecosystem::Cargo,
+            manifest: String::from("Cargo.toml"),
+            build_tool: fact("Cargo", "Cargo.toml"),
+            name: Some(fact("brx", "Cargo.toml")),
+            framework: None,
+            license: Some(fact("MIT", "LICENSE")),
+        }
+    }
+
+    #[test]
+    fn projects_name_their_evidence_only_in_detail() {
+        let mut report = Report::languages(&scan(), &by(Unit::Lines), false);
+        report.projects = Some(vec![ProjectRow::new(&project(), false)]);
+        let plain = json!([{
+            "path": ".",
+            "ecosystem": "cargo",
+            "build_tool": "Cargo",
+            "framework": null,
+            "license": "MIT",
+            "name": "brx"
+        }]);
+        assert_eq!(json(&report)["projects"], plain);
+
+        report.projects = Some(vec![ProjectRow::new(&project(), true)]);
+        let mut detailed = plain;
+        detailed[0]["manifest"] = json!("Cargo.toml");
+        detailed[0]["evidence"] = json!({
+            "build_tool": "Cargo.toml",
+            "framework": null,
+            "license": "LICENSE",
+            "name": "Cargo.toml"
+        });
+        assert_eq!(json(&report)["projects"], detailed);
+    }
+
+    #[test]
+    fn json_writes_the_sections_a_report_holds() {
+        let git = GitSummary {
+            branch: None,
+            head: None,
+            shallow: false,
+            commits: 0,
+            contributors: 0,
+            last_commit: None,
+            changes: Changes::default(),
+            untracked_files: 2,
+        };
+        let mut report = Report::languages(&scan(), &by(Unit::Lines), false);
+        for section in ["activity", "git", "projects"] {
+            assert!(json(&report).get(section).is_none(), "{section}");
+        }
+        report.git = Some(git);
+        assert_eq!(
+            json(&report)["git"],
+            json!({
+                "branch": null,
+                "head": null,
+                "shallow": false,
+                "commits": 0,
+                "contributors": 0,
+                "last_commit": null,
+                "changes": { "insertions": 0, "deletions": 0 },
+                "untracked_files": 2
+            })
+        );
+        report.projects = Some(Vec::new());
+        assert_eq!(json(&report)["projects"], json!([]));
+        report.activity = Some(Activity {
+            daily_commits: vec![1, 0],
+            weekly_commits: vec![0, 2],
+        });
+        assert_eq!(
+            json(&report)["activity"],
+            json!({ "daily_commits": [1, 0], "weekly_commits": [0, 2] })
         );
     }
 
