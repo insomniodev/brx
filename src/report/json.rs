@@ -4,9 +4,11 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
-use super::{Breakdown, GroupRow, ProjectRow, Report, RepositoryRow, Row, Summary, Workspace};
+use super::compare::{ChangeBreakdown, ChangeRow, DeltaDetail, FileSummary, GroupChangeRow};
+use super::{Breakdown, Delta, GroupRow, ProjectRow, Report, RepositoryRow, Row, Summary};
+use super::{Trend, TrendPoint, Workspace};
 use crate::cli::Unit;
-use crate::git::{Activity, GitSummary};
+use crate::git::{Activity, GitSummary, Reference};
 use crate::scan::Warning;
 
 /// The version of the shape `brx` writes.
@@ -17,8 +19,8 @@ const SCHEMA_VERSION: u32 = 1;
 struct Header {
     /// The version of the shape.
     schema_version: u32,
-    /// What the document reports on: `languages`, `directories` or
-    /// `repositories`.
+    /// What the document reports on: `languages`, `directories`,
+    /// `repositories`, `comparison` or `trend`.
     report: &'static str,
     /// What shares and totals are measured in.
     unit: Unit,
@@ -66,6 +68,45 @@ struct WorkspaceDocument<'w> {
     warnings: Option<&'w [Warning]>,
 }
 
+/// What changed since a commit, by language or directory.
+#[derive(Serialize)]
+struct DeltaDocument<'d> {
+    /// What it is and what it measures.
+    #[serde(flatten)]
+    header: Header,
+    /// The commit compared with.
+    reference: &'d Reference,
+    /// How many levels below the root a directory reaches, for directories.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth: Option<usize>,
+    /// The languages, for a comparison by language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    languages: Option<&'d [ChangeRow]>,
+    /// The directories, for a comparison by directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directories: Option<&'d [GroupChangeRow]>,
+    /// How much the rows grew in all.
+    change: i64,
+    /// How many covered files changed, by how.
+    files: FileSummary,
+    /// What a detailed comparison adds, written last.
+    #[serde(flatten)]
+    detail: Option<&'d DeltaDetail>,
+}
+
+/// The totals at several commits and now.
+#[derive(Serialize)]
+struct TrendDocument<'t> {
+    /// What it is and what it measures.
+    #[serde(flatten)]
+    header: Header,
+    /// The commits, then the directory as it is now.
+    points: &'t [TrendPoint],
+    /// Problems that left something out, in a detailed trend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<&'t [Warning]>,
+}
+
 /// Print the report as pretty JSON.
 pub fn write_json(report: &Report, out: &mut impl Write) -> io::Result<()> {
     let (kind, depth, languages, directories) = match &report.breakdown {
@@ -97,6 +138,35 @@ pub fn write_workspace_json(workspace: &Workspace, out: &mut impl Write) -> io::
     write(&document, out)
 }
 
+/// Print the comparison as pretty JSON.
+pub fn write_delta_json(delta: &Delta, out: &mut impl Write) -> io::Result<()> {
+    let (depth, languages, directories) = match &delta.breakdown {
+        ChangeBreakdown::Languages(rows) => (None, Some(&rows[..]), None),
+        ChangeBreakdown::Directories { depth, rows } => (Some(*depth), None, Some(&rows[..])),
+    };
+    let document = DeltaDocument {
+        header: header("comparison", delta.unit),
+        reference: &delta.reference,
+        depth,
+        languages,
+        directories,
+        change: delta.change,
+        files: delta.files,
+        detail: delta.detail.as_ref(),
+    };
+    write(&document, out)
+}
+
+/// Print the trend as pretty JSON.
+pub fn write_trend_json(trend: &Trend, out: &mut impl Write) -> io::Result<()> {
+    let document = TrendDocument {
+        header: header("trend", trend.unit),
+        points: &trend.points,
+        warnings: trend.warnings.as_deref(),
+    };
+    write(&document, out)
+}
+
 /// The start of a document reporting on `report` in `unit`.
 fn header(report: &'static str, unit: Unit) -> Header {
     Header {
@@ -117,6 +187,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::compare::{Comparison, FileChange, FileCount};
     use crate::git::Changes;
     use crate::language;
     use crate::project::{Ecosystem, Fact, Project};
@@ -305,6 +376,213 @@ mod tests {
             json(&report)["activity"],
             json!({ "daily_commits": [1, 0], "weekly_commits": [0, 2] })
         );
+    }
+
+    fn reference() -> Reference {
+        Reference {
+            name: String::from("v1"),
+            commit: String::from("1a2b3c4d"),
+            date: String::from("2026-11-28"),
+        }
+    }
+
+    /// The comparison of `scan` with an earlier one that had the Rust file
+    /// and a Python file of nine lines, since renamed.
+    fn comparison() -> Comparison {
+        let mut before = scan();
+        before.counts.remove(0);
+        let python = language::named("Python").unwrap();
+        let stats = Stats {
+            files: 1,
+            lines: 9,
+            bytes: 90,
+        };
+        before.counts.insert(
+            0,
+            Count {
+                group: String::from("old"),
+                language: python,
+                code: true,
+                stats,
+            },
+        );
+        let html = language::named("HTML").unwrap();
+        let count = |language, lines| FileCount {
+            language,
+            code: true,
+            stats: Stats {
+                files: 1,
+                lines,
+                bytes: lines * 10,
+            },
+        };
+        Comparison {
+            reference: reference(),
+            before,
+            after: scan(),
+            changes: vec![
+                FileChange {
+                    path: String::from("index.html"),
+                    previous_path: None,
+                    before: None,
+                    after: Some(count(html, 1)),
+                },
+                FileChange {
+                    path: String::from("old/a.py"),
+                    previous_path: None,
+                    before: Some(count(python, 9)),
+                    after: None,
+                },
+            ],
+        }
+    }
+
+    fn delta_json(delta: &Delta) -> Value {
+        let mut out = Vec::new();
+        write_delta_json(delta, &mut out).unwrap();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn a_comparison_names_its_reference_and_each_change() {
+        let delta = Delta::new(&comparison(), &by(Unit::Lines), None, false);
+        assert_eq!(
+            delta_json(&delta),
+            json!({
+                "schema_version": 1,
+                "report": "comparison",
+                "unit": "lines",
+                "reference": { "name": "v1", "commit": "1a2b3c4d", "date": "2026-11-28" },
+                "languages": [
+                    { "name": "Python", "change": -9 },
+                    { "name": "HTML", "change": 1 },
+                    { "name": "Rust", "change": 0 }
+                ],
+                "change": -8,
+                "files": { "added": 1, "removed": 1, "modified": 0, "renamed": 0 }
+            })
+        );
+    }
+
+    #[test]
+    fn a_detailed_comparison_adds_both_sides_and_the_files() {
+        let delta = Delta::new(&comparison(), &by(Unit::Files), None, true);
+        let document = delta_json(&delta);
+        assert_eq!(document["change"], 0);
+        assert_eq!(
+            document["languages"][0],
+            json!({
+                "name": "HTML",
+                "change": 1,
+                "kind": "markup",
+                "before": { "files": 0, "lines": 0, "bytes": 0 },
+                "after": { "files": 1, "lines": 1, "bytes": 10 }
+            })
+        );
+        assert_eq!(
+            document["changed_files"],
+            json!([
+                { "path": "index.html", "status": "added", "previous_path": null,
+                  "language": "HTML", "change": 1 },
+                { "path": "old/a.py", "status": "removed", "previous_path": null,
+                  "language": "Python", "change": -1 }
+            ])
+        );
+        let skipped = json!({ "binary": 0, "generated": 0, "vendored": 0, "documentation": 0 });
+        assert_eq!(
+            document["before"],
+            json!({
+                "total": { "files": 2, "lines": 12, "bytes": 120 },
+                "unrecognized_files": 2,
+                "skipped_files": skipped
+            })
+        );
+        assert_eq!(
+            document["after"]["total"],
+            json!({ "files": 2, "lines": 4, "bytes": 40 })
+        );
+        assert_eq!(document["warnings"], json!([]));
+    }
+
+    #[test]
+    fn a_comparison_by_directory_writes_directories_with_their_depth() {
+        let delta = Delta::new(&comparison(), &by(Unit::Lines), Some(1), true);
+        let document = delta_json(&delta);
+        assert_eq!(document["report"], "comparison");
+        assert_eq!(document["depth"], 1);
+        assert!(document.get("languages").is_none(), "{document}");
+        assert_eq!(
+            document["directories"],
+            json!([
+                {
+                    "path": "old",
+                    "change": -9,
+                    "before": { "files": 1, "lines": 9, "bytes": 90 },
+                    "after": { "files": 0, "lines": 0, "bytes": 0 },
+                    "languages": [{
+                        "name": "Python", "change": -9, "kind": "programming",
+                        "before": { "files": 1, "lines": 9, "bytes": 90 },
+                        "after": { "files": 0, "lines": 0, "bytes": 0 }
+                    }]
+                },
+                {
+                    "path": ".",
+                    "change": 1,
+                    "before": { "files": 1, "lines": 3, "bytes": 30 },
+                    "after": { "files": 2, "lines": 4, "bytes": 40 },
+                    "languages": [
+                        { "name": "HTML", "change": 1, "kind": "markup",
+                          "before": { "files": 0, "lines": 0, "bytes": 0 },
+                          "after": { "files": 1, "lines": 1, "bytes": 10 } },
+                        { "name": "Rust", "change": 0, "kind": "programming",
+                          "before": { "files": 1, "lines": 3, "bytes": 30 },
+                          "after": { "files": 1, "lines": 3, "bytes": 30 } }
+                    ]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn a_trend_writes_each_point() {
+        let selection = by(Unit::Lines);
+        let mut trend = Trend {
+            unit: Unit::Lines,
+            points: vec![
+                TrendPoint::new(Some(reference()), &Scan::default(), &selection, false),
+                TrendPoint::new(None, &scan(), &selection, false),
+            ],
+            warnings: None,
+        };
+        let json = |trend: &Trend| -> Value {
+            let mut out = Vec::new();
+            write_trend_json(trend, &mut out).unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        assert_eq!(
+            json(&trend),
+            json!({
+                "schema_version": 1,
+                "report": "trend",
+                "unit": "lines",
+                "points": [
+                    { "reference": "v1", "commit": "1a2b3c4d", "date": "2026-11-28",
+                      "language": null, "total": 0 },
+                    { "reference": null, "commit": null, "date": null,
+                      "language": "Rust", "total": 4 }
+                ]
+            })
+        );
+        trend.points[1] = TrendPoint::new(None, &scan(), &selection, true);
+        trend.warnings = Some(Vec::new());
+        let detailed = json(&trend);
+        assert_eq!(detailed["warnings"], json!([]));
+        let now = &detailed["points"][1];
+        assert_eq!(
+            (&now["files"], &now["lines"], &now["bytes"]),
+            (&json!(2), &json!(4), &json!(40))
+        );
+        assert_eq!(now["languages"][0]["name"], "Rust");
     }
 
     #[test]

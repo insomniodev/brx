@@ -120,6 +120,7 @@ brx [OPTIONS] [PATH]
 | `--unit lines\|bytes\|files` | Measures shares in lines, the default, bytes or files. Rows are ranked by it, ties in name order. |
 | `--group-by directory`, `--depth N` | Break the totals down [by directory](#by-directory); either one is enough. |
 | `--repos` | Summarizes [each repository](#repositories) in `PATH` instead. |
+| `--compare REF` | Shows [what changed](#comparisons) since the commit `REF` names instead. Repeated, shows the [totals at each commit](#trends). |
 | `--hidden`, `--no-ignore`, `--include GLOB`, `--exclude GLOB` | Change which [files are chosen](#choosing-files). |
 | `--language NAME` | Covers only the languages named, whatever their kind. Repeatable; names ignore case. |
 | `--all-languages` | Covers data and prose too. Ignored with `--language`. |
@@ -165,7 +166,9 @@ the activity with them, which then shows only the latest days or weeks.
 The git and project sections start nearer the left edge rather than under
 the bars, and the projects leave out names, then licenses, then
 frameworks. A [repository overview](#repositories) leaves out the dates
-instead. A line still wraps when the names alone are too wide. Output to a
+instead. A [comparison](#comparisons) leaves out what `-l` adds, then
+narrows its bars, and a [trend](#trends) narrows its bars, then leaves out
+the dates. A line still wraps when the names alone are too wide. Output to a
 pipe or a file is never trimmed, nor is JSON.
 
 ### By directory
@@ -207,6 +210,108 @@ An overview has no breakdown by directory and none of the `--activity`,
 `--git` and `--projects` sections, so `--repos` cannot be combined with
 those options.
 
+### Comparisons
+
+`--compare REF` shows what changed in `PATH` since a commit of the
+repository it is in. `REF` is anything git takes for a commit: a tag, a
+branch, an id, `HEAD~10`.
+
+```
+$ brx --compare v0.3.0
+Rust        +1,240 lines  ███████████████████
+TypeScript    -310 lines  ████▊
+CSS            +12 lines  ▏
+Shell            0 lines
+
+Since       v0.3.0 at 1a2b3c4, 2026-11-28
+Total       +942 lines
+Files       3 added, 1 removed, 12 modified, 2 renamed
+```
+
+The commit is on one side and `PATH` as it is now on the other, with its
+staged, unstaged and untracked files alike. Both are
+[chosen](#choosing-files), [classified](#classification) and measured the
+same way, with the same options, so comparing a clean working tree with
+`HEAD` finds no change. Each side goes by its own rules: the commit by the
+`.gitignore`, `.ignore` and [`.gitattributes`](#gitattributes) files it
+holds, `PATH` by those on the disk. Rules that no commit holds apply to
+both as they are now: the repository's `info/exclude`, your global ignore
+file, and the ignore files above the repository.
+
+[Git](#git) reads the commit from the repository: nothing is checked out.
+
+There is a row for each language either side counts, ranked by how much
+it changed in the `--unit` unit, growth or not, ties in name order. Its
+bar is its share of all that changed. With `--group-by directory` or
+`--depth N` the rows are [directories](#by-directory) instead. `-l` adds
+what each row measured at the commit and now, and the same for the total:
+
+```
+$ brx --compare v0.3.0 -l
+Rust        +1,240 lines  ███████████████████       12,051 → 13,291
+TypeScript    -310 lines  ████▊                      6,500 →  6,190
+CSS            +12 lines  ▏                            488 →    500
+Shell            0 lines                                12 →     12
+
+Since       v0.3.0 at 1a2b3c4, 2026-11-28
+Total       +942 lines, 19,051 → 19,993
+Files       3 added, 1 removed, 12 modified, 2 renamed
+```
+
+`Files` counts the files the report covers that are not the same on both
+sides:
+
+- **added**: covered now and not at the commit;
+- **removed**: covered at the commit and not now;
+- **modified**: at the same path, with other contents or another language;
+- **renamed**: at another path, with the same contents.
+
+A file is covered when it is counted and its language is one the
+[`--language` options](#usage) select. So a file that an ignore rule or an
+attribute newly leaves out is removed, and `--all-languages` adds the data
+and prose files that changed. A file that moved and changed is one removed
+and one added. Empty files, all alike, are never renamed.
+
+What a comparison leaves out or cannot tell:
+
+- A directory below `PATH` that is a repository of its own, having a
+  `.git`, is left out of both sides: a submodule, a clone or a linked
+  worktree. The commit holds none of its files. A plain scan counts them.
+- The commit's files are measured as git stores them. Where git converts
+  line endings on checkout, or a filter such as Git LFS rewrites a file,
+  the stored file and the one on the disk differ in bytes, and with a
+  filter in lines too, though nothing was edited.
+- A rule file in `PATH` that the commit does not hold as a file applies to
+  `PATH` alone: one that git ignores, or a symbolic link to one. A working
+  tree that git calls clean then still differs from its commit.
+- Files whose names differ only in bytes that are not UTF-8 are taken for
+  one file.
+- The commit is read whole, one file after another, so a comparison takes
+  longer than a scan: about ten times as long on a tree of 100 MB.
+
+A comparison has none of the `--activity`, `--git` and `--projects`
+sections, so `--compare` cannot be combined with those options, nor with
+`--repos`.
+
+#### Trends
+
+Repeat `--compare` for the totals of `PATH` at each commit, in the order
+given, and as it is now. Each line has the day the commit was made, in
+UTC, its total in the `--unit` unit, how much that is over the line
+before, and a bar scaled to the largest total:
+
+```
+$ brx --compare v0.1.0 --compare v0.2.0 --compare v0.3.0
+v0.1.0  2026-10-02   1,204 lines          ██▍
+v0.2.0  2026-11-01   6,310 lines  +5,106  ████████████▋
+v0.3.0  2026-11-28  10,400 lines  +4,090  ████████████████████▊
+now                 12,051 lines  +1,651  ████████████████████████
+```
+
+Every commit is read as a [comparison](#comparisons) reads its one, and
+all are looked up before the first is read. The totals are not broken
+down by directory: `--group-by` and `--depth` change nothing here.
+
 ### Projects
 
 `--projects` lists the projects in the files the scan
@@ -246,8 +351,9 @@ Manifests' values are given as written.
 ### JSON
 
 `-f json` prints a document that names its `schema_version`,
-currently 1, its `report` (`languages`, `directories` or `repositories`)
-and its `unit`, which percentages and totals are in:
+currently 1, its `report` (`languages`, `directories`, `repositories`,
+`comparison` or `trend`) and its `unit`, which percentages, totals and
+changes are in:
 
 ```
 $ brx -f json --unit bytes -l
@@ -302,6 +408,70 @@ adds each one's totals and `languages`, and the `warnings`. Each warning
 has the `path` it is about, or `null`, its `kind` (`unreadable`,
 `ignore_rule`, `attributes`, `git` or `other`) and its `message`, sorted
 by path.
+
+A `comparison` report has the `reference` it compares with: its `name` as
+given, the full id of its `commit`, and the UTC `date` the commit was
+made. It lists `languages`, or `depth` and `directories`, each row with
+its `name` or `path` and its `change`, negative when it shrank. `change`
+is also the change in all, and `files` counts the `added`, `removed`,
+`modified` and `renamed` files.
+
+```
+$ brx --compare v0.3.0 -f json
+{
+  "schema_version": 1,
+  "report": "comparison",
+  "unit": "lines",
+  "reference": {
+    "name": "v0.3.0",
+    "commit": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+    "date": "2026-11-28"
+  },
+  "languages": [
+    {
+      "name": "Rust",
+      "change": 1240
+    },
+    {
+      "name": "TypeScript",
+      "change": -310
+    },
+    {
+      "name": "CSS",
+      "change": 12
+    },
+    {
+      "name": "Shell",
+      "change": 0
+    }
+  ],
+  "change": 942,
+  "files": {
+    "added": 3,
+    "removed": 1,
+    "modified": 12,
+    "renamed": 2
+  }
+}
+```
+
+Under `-l`, each row adds its totals `before`, at the commit, and `after`,
+now, a language its `kind`, and a directory its own `languages`. The
+document adds:
+
+- `changed_files`: each with its `path`, its `status` (`added`, `removed`,
+  `modified` or `renamed`), its `previous_path` when renamed, else `null`,
+  its `language`, and its `change`, sorted by path;
+- `before` and `after`: the `total`, `unrecognized_files` and
+  `skipped_files` of each side;
+- the `warnings` of both sides.
+
+A `trend` report lists `points`: each commit in the order given, then
+`PATH` as it is now. A point has its `reference`, as given, its `commit`
+and its `date`, all `null` for now, its leading `language`, `null` when
+nothing is counted, and its `total`. Under `-l` it adds its totals and
+`languages`, and the document the `warnings`.
+
 Fields added in later versions of schema 1 appear alongside these.
 
 ## Warnings and exit status
@@ -313,10 +483,14 @@ a `brx: warning:` line. The rest is still counted,
 and the exit status stays 0, unless you pass `--strict`: then the report
 is still written in full, and `brx` exits with status 3 after it.
 
+A problem with a file of a commit that [`--compare`](#comparisons) reads
+is a warning too, and names the file as git does: `REF:path/from/the/top`.
+
 `brx` fails with exit status 1 when `PATH` is not a directory it can read,
-a glob does not parse, or the output cannot be written, and with status 2
-when the options are not valid. Status 3 therefore always comes with a
-whole report.
+a glob does not parse, the output cannot be written, or a commit to
+compare with cannot be read: git gives the same [reasons](#git) as for a
+warning, or says `no such commit`. It fails with status 2 when the options
+are not valid. Status 3 therefore always comes with a whole report.
 
 ## Activity
 
@@ -374,8 +548,9 @@ commits. Counting commits and contributors reads the whole history of the
 directory, which takes seconds on a large repository, so only `--git`
 asks for them.
 
-`brx` runs the `git` program only for `--git`, `--activity` and the last
-commits of a [repository overview](#repositories). It removes any environment variable that would
+`brx` runs the `git` program only for `--git`, `--activity`,
+[`--compare`](#comparisons) and the last commits of a
+[repository overview](#repositories). It removes any environment variable that would
 point git at another repository. It sets `LC_ALL=C` so that it can read
 git's errors, and `GIT_OPTIONAL_LOCKS=0`, which `--no-optional-locks` would
 also set. The commands it runs only read, and none of them refreshes or
@@ -393,10 +568,20 @@ writes the index:
 | Untracked files | `git ls-files --others --exclude-standard -z -- .` |
 | Activity | `git log --format=%ct --since=@TIME -- .` |
 | A repository's last commit in an overview | `git --git-dir=.git rev-parse --verify --quiet HEAD`, then `git --git-dir=.git log -1 --format=%ct` |
+| The commit to compare with | `git rev-parse --verify --quiet REF`, the same with `ID^{commit}`, then `git log -1 --format=%ct ID --` |
+| Where the directory is in the commit | `git rev-parse --is-inside-work-tree --show-prefix` |
+| The files of the commit | `git ls-tree -r -z --full-tree ID` |
+| Their contents | `git cat-file --batch`, given their ids |
+| The contents a partial clone lacks, once git stops over one | `git rev-list --objects --missing=print --no-walk ID` |
 
 Any git from 2.5 on will do. A git older than 2.15 does not know
 `GIT_OPTIONAL_LOCKS` and ignores it rather than failing, which changes
-nothing, as the commands above never write.
+nothing, as the commands above never write. The last three run with
+`GIT_NO_LAZY_FETCH=1`, so that in a partial clone they fetch nothing: a
+file whose contents the clone does not hold is a warning, and counts as
+not there, and a commit whose directories it does not hold cannot be
+read. A git older than 2.45 may not know the variable, and fetches what
+is missing.
 
 When `--git` or `--activity` cannot get an answer, `brx` prints a warning
 of kind `git` that says why:
@@ -414,7 +599,10 @@ of kind `git` that says why:
 totals by directory group and language, the skipped and unrecognized
 files, and the warnings. `brx::projects` finds the projects among the files
 that scan chose. `brx::git_summary` and `brx::git_activity` ask git about
-a directory, and say which problem stopped them. `brx::run` does everything the binary does; build
+a directory, and say which problem stopped them. `brx::analyze_commit`
+scans what the directory held at a commit, and `brx::compare` returns that
+scan, the scan of the directory as it is now, and each counted file that
+differs between them. `brx::run` does everything the binary does; build
 its `Args` with `Args { path, ..Args::default() }` so that options added
 later do not break your code.
 

@@ -1,5 +1,6 @@
 //! Turning scans into ranked breakdowns, and printing them.
 
+mod compare;
 mod json;
 mod text;
 
@@ -7,8 +8,9 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-pub use self::json::{write_json, write_workspace_json};
-pub use self::text::{write_text, write_workspace_text};
+pub use self::compare::{Delta, Trend, TrendPoint};
+pub use self::json::{write_delta_json, write_json, write_trend_json, write_workspace_json};
+pub use self::text::{write_delta_text, write_text, write_trend_text, write_workspace_text};
 use crate::cli::Unit;
 use crate::git::{Activity, GitSummary};
 use crate::language::{Kind, Language};
@@ -29,10 +31,16 @@ pub struct Selection {
 impl Selection {
     /// Whether the report covers the files of `count`.
     fn covers(&self, count: &Count) -> bool {
+        self.covers_language(count.language, count.code)
+    }
+
+    /// Whether the report covers files of `language` that count as `code`
+    /// or not.
+    fn covers_language(&self, language: &Language, code: bool) -> bool {
         if self.languages.is_empty() {
-            count.code || self.all_languages
+            code || self.all_languages
         } else {
-            self.languages.iter().any(|l| l.name == count.language.name)
+            self.languages.iter().any(|l| l.name == language.name)
         }
     }
 

@@ -4,6 +4,8 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use crate::git::Problem;
+
 /// A failure that stops a run, or under `--strict` fails it.
 #[derive(Debug)]
 pub enum Error {
@@ -25,6 +27,13 @@ pub enum Error {
     },
     /// A `--language` names no language `brx` knows.
     UnknownLanguage(String),
+    /// The commit to compare with could not be read.
+    Compare {
+        /// What was given to name the commit.
+        reference: String,
+        /// Why git could not read it.
+        problem: Problem,
+    },
     /// Writing the breakdown failed.
     Output(io::Error),
     /// The breakdown was written, but under `--strict`, and something could
@@ -39,6 +48,7 @@ impl fmt::Display for Error {
             Error::Unreadable { path, .. } => write!(f, "could not read {}", path.display()),
             Error::Glob { glob, .. } => write!(f, "invalid glob {glob}"),
             Error::UnknownLanguage(name) => write!(f, "unknown language {name}"),
+            Error::Compare { reference, .. } => write!(f, "could not compare with {reference}"),
             Error::Output(_) => write!(f, "could not write output"),
             Error::Incomplete(1) => write!(f, "incomplete scan: 1 warning"),
             Error::Incomplete(warnings) => write!(f, "incomplete scan: {warnings} warnings"),
@@ -52,6 +62,7 @@ impl std::error::Error for Error {
             Error::NotADirectory(_) | Error::UnknownLanguage(_) | Error::Incomplete(_) => None,
             Error::Unreadable { source, .. } | Error::Output(source) => Some(source),
             Error::Glob { source, .. } => Some(source),
+            Error::Compare { problem, .. } => Some(problem),
         }
     }
 }

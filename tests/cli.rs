@@ -1879,3 +1879,888 @@ fn projects_name_the_manifest_behind_each_result() {
     assert!(text.contains("\n\nProjects  "), "{text}");
     assert!(text.contains("  web          pnpm "), "{text}");
 }
+
+/// Tag the commit HEAD names in `dir` as `name`.
+fn tag(dir: &Path, name: &str) {
+    assert_git_succeeded(&git(dir, &["tag", name], 0).unwrap());
+}
+
+/// Write `files` (path, contents) under `dir`.
+fn write(dir: &Path, files: &[(&str, &str)]) {
+    for (path, contents) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+}
+
+/// Each row of a comparison's `rows` array as its `key` and its change.
+fn changes<'r>(report: &'r Value, rows: &str, key: &str) -> Vec<(&'r str, i64)> {
+    let rows = report[rows].as_array().unwrap().iter();
+    rows.map(|row| (row[key].as_str().unwrap(), row["change"].as_i64().unwrap()))
+        .collect()
+}
+
+/// A comparison's summary of the files that changed, as written.
+fn files(added: u64, removed: u64, modified: u64, renamed: u64) -> Value {
+    serde_json::json!({
+        "added": added,
+        "removed": removed,
+        "modified": modified,
+        "renamed": renamed
+    })
+}
+
+/// A repository whose one commit holds files that every rule for choosing
+/// and classifying them applies to, and whose working tree holds nothing
+/// else.
+fn clean_repository() -> Option<TempDir> {
+    let dir = repository(&[
+        ("main.rs", "fn main() {}\n"),
+        ("README.md", "# x\n\ntext\n"),
+        ("Cargo.lock", "# generated\n"),
+        (".hidden/tool.py", "x = 1\n"),
+        (".config.rb", "x = 1\n"),
+        ("src/lib.rs", "pub fn a() {}\npub fn b() {}\n"),
+        ("src/gen.rs", "// @generated\nfn g() {}\n"),
+        ("src/blob.rs", "fn x() {}\0\n"),
+        ("src/deep/er/mod.rs", "mod x;\n"),
+        ("src/deep/er/tracked.tmp.rs", "tracked though ignored\n"),
+        ("src/deep/.gitignore", "*.tmp.rs\n"),
+        ("src/page.tpl", "<p>\n</p>\n"),
+        ("src/.gitattributes", "*.tpl linguist-language=HTML\n"),
+        ("web/app.ts", "let a = 1;\nlet b = 2;\nlet c = 3;\n"),
+        ("web/node_modules/x/index.js", "x\n"),
+        ("web/notes.md", "kept by .ignore\n"),
+        ("web/.ignore", "!notes.md\n"),
+        ("docs/api.rs", "fn doc() {}\n"),
+        ("odd/file.xyz", "?\n"),
+        ("odd/run", "#!/usr/bin/env python3\nprint(1)\n"),
+        (
+            ".gitignore",
+            "/target/\n*.log\nnotes.md\n/build/*\n!/build/keep/\n",
+        ),
+        (
+            ".gitattributes",
+            "docs/** linguist-documentation\n*.md linguist-detectable\n",
+        ),
+        ("build/keep/in.rs", "fn kept() {}\n"),
+    ])?;
+    let path = dir.path();
+    // Ignored files that are tracked count on neither side.
+    let tracked = ["src/deep/er/tracked.tmp.rs", "web/notes.md"];
+    let add = [
+        &["add", "--all"][..],
+        &[&["add", "--force"][..], &tracked].concat(),
+    ];
+    for args in add {
+        assert_git_succeeded(&git(path, args, 2).unwrap());
+    }
+    assert_git_succeeded(&git(path, &["commit", "--message", "first"], 2).unwrap());
+    assert_eq!(git_says(path, &["status", "--porcelain"]), "");
+    Some(dir)
+}
+
+/// Option sets that change which files are chosen, covered or how they
+/// are measured and grouped.
+const VIEWS: [&[&str]; 12] = [
+    &[],
+    &["--unit", "bytes"],
+    &["--unit", "files"],
+    &["--all-languages"],
+    &["--language", "markdown", "--language", "rust"],
+    &["--hidden"],
+    &["--no-ignore"],
+    &["--include", "*.rs", "--include", "web/**"],
+    &["--exclude", "src", "--exclude", "*.ts"],
+    &["--group-by", "directory"],
+    &["--depth", "2", "--unit", "files"],
+    &["--hidden", "--no-ignore", "--all-languages", "--depth", "3"],
+];
+
+#[test]
+fn comparing_a_clean_tree_with_its_commit_finds_no_change() {
+    let Some(dir) = clean_repository() else {
+        return;
+    };
+    let check = |view: &[&str]| {
+        for path in [".", "src", "src/deep", "web", "build"] {
+            let args = [&["--compare", "HEAD", "-l", path][..], view].concat();
+            let report = json(dir.path(), &args);
+            let context = format!("{args:?}: {report}");
+            assert_eq!(report["report"], "comparison", "{context}");
+            assert_eq!(report["change"], 0, "{context}");
+            assert_eq!(report["files"], files(0, 0, 0, 0), "{context}");
+            assert_eq!(report["changed_files"], serde_json::json!([]), "{context}");
+            assert_eq!(report["before"], report["after"], "{context}");
+            assert_eq!(report["warnings"], serde_json::json!([]), "{context}");
+            let (rows, key) = match report.get("directories") {
+                Some(_) => ("directories", "path"),
+                None => ("languages", "name"),
+            };
+            let rows = changes(&report, rows, key);
+            assert!(rows.iter().all(|&(_, change)| change == 0), "{context}");
+            // Each side is the scan of the directory with the same options.
+            let scan = json(dir.path(), &[&["-l", path][..], view].concat());
+            assert_eq!(report["after"]["total"], scan["total"], "{context}");
+            let skipped = &report["after"]["skipped_files"];
+            assert_eq!(skipped, &scan["skipped_files"], "{context}");
+            let unrecognized = &report["after"]["unrecognized_files"];
+            assert_eq!(unrecognized, &scan["unrecognized_files"], "{context}");
+        }
+    };
+    // `--no-ignore` sets the ignore rules aside, and so does `--include`
+    // for the files it names: those views go first, while no file is
+    // ignored.
+    let sets_aside = |view: &[&str]| view.contains(&"--no-ignore") || view.contains(&"--include");
+    let (unignoring, ignoring): (Vec<_>, Vec<_>) = VIEWS.iter().partition(|view| sets_aside(view));
+    assert!(!unignoring.is_empty() && !ignoring.is_empty());
+    unignoring.into_iter().for_each(&check);
+    // Ignored files that are not tracked leave the tree clean, for a scan
+    // that honors the ignore rules.
+    write(
+        dir.path(),
+        &[
+            ("target/debug/out.rs", "fn built() {}\n"),
+            ("trace.log", "noise\n"),
+            ("build/out.rs", "fn out() {}\n"),
+        ],
+    );
+    assert_eq!(git_says(dir.path(), &["status", "--porcelain"]), "");
+    ignoring.into_iter().for_each(check);
+    // Without the ignore rules, the ignored files are files like any other.
+    let unignored = json(dir.path(), &["--compare", "HEAD", "--no-ignore"]);
+    assert_eq!(unignored["files"], files(2, 0, 0, 0));
+    assert_eq!(unignored["change"], 2);
+    // The fixture is not empty where it matters.
+    let report = json(dir.path(), &["--compare", "HEAD", "-l"]);
+    let names: Vec<_> = changes(&report, "languages", "name");
+    let expected = ["HTML", "Markdown", "Python", "Rust", "TypeScript"].map(|name| (name, 0));
+    assert_eq!(names, expected);
+    assert_eq!(report["before"]["total"]["files"], 9);
+    assert_eq!(report["before"]["skipped_files"], skipped(1, 2, 1, 1));
+    assert_eq!(report["before"]["unrecognized_files"], 1);
+
+    let text = text(dir.path(), &["--compare", "HEAD"]);
+    let head = git_says(dir.path(), &["rev-parse", "--short=7", "HEAD"]);
+    let day = git_says(dir.path(), &["log", "-1", "--format=%cs"]);
+    assert_eq!(
+        text,
+        format!(
+            "HTML        0 lines\n\
+             Markdown    0 lines\n\
+             Python      0 lines\n\
+             Rust        0 lines\n\
+             TypeScript  0 lines\n\
+             \n\
+             Since       HEAD at {head}, {day}\n\
+             Total       0 lines\n\
+             Files       none changed\n"
+        )
+    );
+}
+
+/// A repository with one commit, tagged `v1`, and a working tree that has
+/// since edited a file, deleted one, moved one, and added one, with another
+/// staged.
+fn changed_repository() -> Option<TempDir> {
+    let dir = repository(&[
+        ("a.rs", "fn a() {}\nfn b() {}\nfn c() {}\n"),
+        ("b.rs", "fn d() {}\nfn e() {}\n"),
+        ("gone.py", "a = 1\nb = 2\nc = 3\nd = 4\n"),
+        ("old/name.rs", "mod a;\nmod b;\nmod c;\nmod d;\nmod e;\n"),
+        ("keep.css", "a {}\n"),
+        ("notes.md", "notes\n"),
+    ])?;
+    let path = dir.path();
+    commit_all(path, 3);
+    tag(path, "v1");
+    write(
+        path,
+        &[
+            (
+                "a.rs",
+                "fn a() {}\nfn b() {}\nfn c() {}\nfn x() {}\nfn y() {}\n",
+            ),
+            ("new.go", "package new\n\n"),
+            ("staged.rs", "fn s() {}\n"),
+            ("notes.md", "notes\nmore\n"),
+        ],
+    );
+    assert_git_succeeded(&git(path, &["add", "staged.rs"], 0).unwrap());
+    fs::remove_file(path.join("gone.py")).unwrap();
+    fs::create_dir(path.join("new")).unwrap();
+    fs::rename(path.join("old/name.rs"), path.join("new/name.rs")).unwrap();
+    Some(dir)
+}
+
+#[test]
+fn comparing_tells_edits_additions_deletions_and_renames() {
+    use serde_json::json;
+
+    let Some(dir) = changed_repository() else {
+        return;
+    };
+    let report = json(dir.path(), &["--compare", "v1"]);
+    assert_eq!(report["unit"], "lines");
+    assert_eq!(report["reference"]["name"], "v1");
+    let head = git_says(dir.path(), &["rev-parse", "HEAD"]);
+    assert_eq!(report["reference"]["commit"], head.as_str());
+    let day = git_says(dir.path(), &["log", "-1", "--format=%cs"]);
+    assert_eq!(report["reference"]["date"], day.as_str());
+    assert_eq!(
+        changes(&report, "languages", "name"),
+        [("Python", -4), ("Rust", 3), ("Go", 2), ("CSS", 0)]
+    );
+    assert_eq!(report["change"], 1);
+    assert_eq!(report["files"], files(2, 1, 1, 1));
+    // Without `-l`, that is all there is.
+    for detail in ["changed_files", "before", "after", "warnings"] {
+        assert!(report.get(detail).is_none(), "{detail}: {report}");
+    }
+    assert_eq!(
+        report["languages"][0],
+        json!({ "name": "Python", "change": -4 })
+    );
+
+    let detailed = json(dir.path(), &["--compare", "v1", "-l"]);
+    assert_eq!(
+        detailed["languages"][1],
+        json!({
+            "name": "Rust",
+            "change": 3,
+            "kind": "programming",
+            "before": { "files": 3, "lines": 10, "bytes": 85 },
+            "after": { "files": 4, "lines": 13, "bytes": 115 }
+        })
+    );
+    let file = |path: &str, status: &str, language: &str, change: i64| {
+        json!({ "path": path, "status": status, "previous_path": null,
+                "language": language, "change": change })
+    };
+    let mut moved = file("new/name.rs", "renamed", "Rust", 0);
+    moved["previous_path"] = json!("old/name.rs");
+    assert_eq!(
+        detailed["changed_files"],
+        json!([
+            file("a.rs", "modified", "Rust", 2),
+            file("gone.py", "removed", "Python", -4),
+            file("new.go", "added", "Go", 2),
+            moved,
+            file("staged.rs", "added", "Rust", 1),
+        ])
+    );
+    assert_eq!(detailed["before"]["total"]["lines"], 15);
+    assert_eq!(detailed["after"]["total"]["lines"], 16);
+
+    // Other units measure the same changes.
+    let by_files = json(dir.path(), &["--compare", "v1", "--unit", "files", "-l"]);
+    assert_eq!(
+        changes(&by_files, "languages", "name"),
+        [("Go", 1), ("Python", -1), ("Rust", 1), ("CSS", 0)]
+    );
+    assert_eq!(by_files["change"], 1);
+    assert_eq!(by_files["changed_files"][0]["change"], 0);
+    assert_eq!(by_files["changed_files"][1]["change"], -1);
+    // What a report covers decides which files it counts as changed.
+    let prose = json(
+        dir.path(),
+        &["--compare", "v1", "--language", "markdown", "-l"],
+    );
+    assert_eq!(changes(&prose, "languages", "name"), [("Markdown", 1)]);
+    assert_eq!(prose["files"], files(0, 0, 1, 0));
+    assert_eq!(prose["changed_files"][0]["path"], "notes.md");
+
+    let by_directory = json(
+        dir.path(),
+        &["--compare", "v1", "--group-by", "directory", "-l"],
+    );
+    assert_eq!(by_directory["report"], "comparison");
+    assert_eq!(by_directory["depth"], 1);
+    assert_eq!(
+        changes(&by_directory, "directories", "path"),
+        [("new", 5), ("old", -5), (".", 1)]
+    );
+    assert_eq!(by_directory["change"], detailed["change"]);
+    assert_eq!(by_directory["before"], detailed["before"]);
+    assert_eq!(by_directory["after"], detailed["after"]);
+    assert_eq!(by_directory["files"], detailed["files"]);
+    assert_eq!(
+        by_directory["directories"][2]["languages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (
+                row["name"].as_str().unwrap(),
+                row["change"].as_i64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [("Python", -4), ("Rust", 3), ("Go", 2), ("CSS", 0)]
+    );
+}
+
+#[test]
+fn comparing_prints_each_change_then_the_total_and_the_files() {
+    let Some(dir) = changed_repository() else {
+        return;
+    };
+    let head = git_says(dir.path(), &["rev-parse", "--short=7", "HEAD"]);
+    let day = git_says(dir.path(), &["log", "-1", "--format=%cs"]);
+    let bar = |cells: usize| "█".repeat(cells);
+    let pad = |cells: usize| " ".repeat(24 - cells);
+    assert_eq!(
+        text(dir.path(), &["--compare", "v1"]),
+        format!(
+            "Python  -4 lines  {}▋\n\
+             Rust    +3 lines  {}\n\
+             Go      +2 lines  {}▍\n\
+             CSS      0 lines\n\
+             \n\
+             Since   v1 at {head}, {day}\n\
+             Total   +1 line\n\
+             Files   2 added, 1 removed, 1 modified, 1 renamed\n",
+            bar(10),
+            bar(8),
+            bar(5)
+        )
+    );
+    assert_eq!(
+        text(dir.path(), &["--compare", "v1", "-l"]),
+        format!(
+            "Python  -4 lines  {}▋{}   4 →  0\n\
+             Rust    +3 lines  {}{}  10 → 13\n\
+             Go      +2 lines  {}▍{}   0 →  2\n\
+             CSS      0 lines  {}   1 →  1\n\
+             \n\
+             Since   v1 at {head}, {day}\n\
+             Total   +1 line, 15 → 16\n\
+             Files   2 added, 1 removed, 1 modified, 1 renamed\n",
+            bar(10),
+            pad(11),
+            bar(8),
+            pad(8),
+            bar(5),
+            pad(6),
+            pad(0)
+        )
+    );
+}
+
+#[test]
+fn comparing_reads_each_side_by_its_own_rules() {
+    let Some(dir) = repository(&[
+        ("page.tpl", "<p>\n</p>\n"),
+        ("gen/out.rs", "fn a() {}\nfn b() {}\nfn c() {}\n"),
+        ("scratch/x.rs", "fn x() {}\n"),
+        ("lib/vendor/dep.c", "int x;\n"),
+        ("main.rs", "fn main() {}\n"),
+        (".gitignore", "scratch/\n"),
+        (
+            ".gitattributes",
+            "*.tpl linguist-language=HTML\ngen/** linguist-generated\n",
+        ),
+    ]) else {
+        return;
+    };
+    let path = dir.path();
+    assert_git_succeeded(&git(path, &["add", "--all", "--force"], 1).unwrap());
+    assert_git_succeeded(&git(path, &["commit", "--message", "first"], 1).unwrap());
+    // Nothing but the rules changes: no file's contents do.
+    write(
+        path,
+        &[
+            (".gitignore", "main.rs\n"),
+            (
+                ".gitattributes",
+                "*.tpl linguist-language=Go\nlib/vendor/** -linguist-vendored\n",
+            ),
+        ],
+    );
+    let report = json(path, &["--compare", "HEAD", "-l"]);
+    assert_eq!(
+        changes(&report, "languages", "name"),
+        [("Rust", 3), ("Go", 2), ("HTML", -2), ("C", 1)]
+    );
+    assert_eq!(report["before"]["skipped_files"], skipped(0, 1, 1, 0));
+    assert_eq!(report["after"]["skipped_files"], skipped(0, 0, 0, 0));
+    assert_eq!(report["files"], files(3, 1, 1, 0));
+    let statuses: Vec<_> = report["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            let field = |name: &str| file[name].as_str().unwrap();
+            (field("path"), field("status"), field("language"))
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("gen/out.rs", "added", "Rust"),
+            ("lib/vendor/dep.c", "added", "C"),
+            ("main.rs", "removed", "Rust"),
+            ("page.tpl", "modified", "Go"),
+            ("scratch/x.rs", "added", "Rust"),
+        ]
+    );
+}
+
+#[test]
+fn comparing_measures_growth_from_nothing_and_back() {
+    let Some(dir) = repository(&[("README.md", "# x\n")]) else {
+        return;
+    };
+    let path = dir.path();
+    commit_all(path, 2);
+    tag(path, "empty");
+    write(
+        path,
+        &[
+            ("src/lib.rs", "fn a() {}\nfn b() {}\n"),
+            ("src/app.py", "a = 1\n"),
+        ],
+    );
+    commit_all(path, 1);
+    tag(path, "full");
+    fs::remove_dir_all(path.join("src")).unwrap();
+    fs::create_dir(path.join("src")).unwrap();
+
+    // From a commit with nothing to count, in the whole tree and in a
+    // directory the commit did not have.
+    for root in [".", "src"] {
+        let grown = json(path, &["--compare", "empty", "-l", root]);
+        assert_eq!(grown["change"], 0, "{root}");
+        assert_eq!(grown["languages"], serde_json::json!([]), "{root}");
+    }
+    commit_all(path, 0);
+    write(path, &[("src/lib.rs", "fn a() {}\nfn b() {}\n")]);
+    let grown = json(path, &["--compare", "empty", "-l", "src"]);
+    assert_eq!(changes(&grown, "languages", "name"), [("Rust", 2)]);
+    assert_eq!(
+        grown["before"]["total"],
+        serde_json::json!({ "files": 0, "lines": 0, "bytes": 0 })
+    );
+    assert_eq!(grown["files"], files(1, 0, 0, 0));
+    // And down to nothing from a commit that had it all.
+    fs::remove_file(path.join("src/lib.rs")).unwrap();
+    let shrunk = json(path, &["--compare", "full"]);
+    assert_eq!(
+        changes(&shrunk, "languages", "name"),
+        [("Rust", -2), ("Python", -1)]
+    );
+    assert_eq!(shrunk["change"], -3);
+    assert_eq!(shrunk["files"], files(0, 2, 0, 0));
+    let text = text(path, &["--compare", "empty", "src"]);
+    assert!(
+        text.starts_with("No recognized source files.\n\nSince  empty at "),
+        "{text}"
+    );
+}
+
+/// Every file under `dir`, the repository's own included, with when it was
+/// last written and what it holds.
+fn state(dir: &Path) -> Vec<(std::path::PathBuf, SystemTime, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                pending.push(path);
+            } else {
+                let contents = fs::read(&path).unwrap();
+                found.push((path, metadata.modified().unwrap(), contents));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn comparing_leaves_the_index_and_the_working_tree_as_they_were() {
+    let Some(dir) = changed_repository() else {
+        return;
+    };
+    let path = dir.path();
+    commit_all(path, 1);
+    // Staged, unstaged, untracked and ignored changes, all at once.
+    write(
+        path,
+        &[
+            ("a.rs", "fn rewritten() {}\n"),
+            ("staged.rs", "fn s() {}\nfn t() {}\n"),
+            ("untracked.rs", "fn u() {}\n"),
+            (".gitignore", "*.log\n"),
+            ("debug.log", "noise\n"),
+        ],
+    );
+    assert_git_succeeded(&git(path, &["add", "staged.rs"], 0).unwrap());
+    fs::write(path.join("staged.rs"), "fn s() {}\nfn t() {}\nfn u() {}\n").unwrap();
+    let status = [
+        "status",
+        "--porcelain=v1",
+        "--ignored",
+        "--untracked-files=all",
+    ];
+    // Reading the status may refresh the index: do it before taking stock.
+    let before_status = git_says(path, &status);
+    let before = state(path);
+    assert!(before.iter().any(|(file, ..)| file.ends_with(".git/index")));
+
+    for args in [
+        &["--compare", "v1"][..],
+        &["--compare", "HEAD", "-l", "-f", "json"],
+        &[
+            "--compare",
+            "HEAD~1",
+            "--group-by",
+            "directory",
+            "--hidden",
+            "--no-ignore",
+        ],
+        &["--compare", "v1", "--compare", "HEAD", "-l"],
+        &["--compare", "v1", "old"],
+    ] {
+        let output = brx_cmd(path).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(state(path) == before, "{args:?} changed the repository");
+    }
+    // A comparison that fails writes nothing either.
+    brx_cmd(path).args(["--compare", "nope"]).assert().failure();
+    assert!(state(path) == before);
+    assert_eq!(git_says(path, &status), before_status);
+}
+
+#[test]
+fn comparing_fails_when_the_commit_cannot_be_read() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    let fails = |dir: &Path, args: &[&str], why: &str| {
+        let output = brx_cmd(dir).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "", "{args:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("brx: {why}\n")
+        );
+    };
+    // No commits yet.
+    fails(
+        dir.path(),
+        &["--compare", "HEAD"],
+        "could not compare with HEAD: no such commit",
+    );
+    commit_all(dir.path(), 0);
+    for name in ["nope", "HEAD~1", "HEAD:main.rs", "HEAD^{tree}"] {
+        let why = format!("could not compare with {name}: no such commit");
+        fails(dir.path(), &["--compare", name, "-f", "json"], &why);
+    }
+    // Every commit is checked before any is read.
+    let why = "could not compare with v9: no such commit";
+    fails(dir.path(), &["--compare", "HEAD", "--compare", "v9"], why);
+    // A value that git would read as an option names no commit.
+    fails(
+        dir.path(),
+        &["--compare=--all"],
+        "could not compare with --all: no such commit",
+    );
+    fails(
+        dir.path(),
+        &["--compare", "HEAD", "missing"],
+        "missing is not a directory",
+    );
+
+    let outside = fixture(&[("main.rs", "fn main() {}\n")]);
+    let why = "could not compare with HEAD: not in a git repository";
+    fails(outside.path(), &["--compare", "HEAD"], why);
+    fails(
+        outside.path(),
+        &["--compare", "HEAD", "--compare", "HEAD"],
+        why,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn comparing_fails_with_what_git_said_or_without_git() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
+    let run = |bin: &Path| {
+        let output = brx_cmd(dir.path())
+            .args(["--compare", "HEAD"])
+            .env("PATH", bin)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let empty = TempDir::new().unwrap();
+    assert_eq!(
+        run(empty.path()),
+        "brx: could not compare with HEAD: git is not installed\n"
+    );
+    let bin = fake_git("echo 'fatal: something broke' >&2; exit 128");
+    assert_eq!(
+        run(bin.path()),
+        "brx: could not compare with HEAD: git rev-parse failed: fatal: something broke\n"
+    );
+}
+
+#[test]
+fn comparing_takes_no_overview_and_no_sections() {
+    let dir = fixture(&[("main.rs", "fn main() {}\n")]);
+    for option in ["--repos", "--git", "--activity", "--projects"] {
+        brx_cmd(dir.path())
+            .args(["--compare", "HEAD", option])
+            .assert()
+            .code(2)
+            .stderr(contains("cannot be used with"));
+    }
+}
+
+#[test]
+fn comparing_warns_about_either_side_and_strict_fails_after_the_report() {
+    let Some(dir) = repository(&[
+        ("main.rs", "fn main() {}\n"),
+        ("sub/lib.rs", "fn a() {}\n"),
+        ("sub/.gitattributes", "{a linguist-vendored\n"),
+    ]) else {
+        return;
+    };
+    let path = dir.path();
+    commit_all(path, 1);
+    tag(path, "v1");
+    write(
+        path,
+        &[("sub/.gitattributes", ""), ("sub/.gitignore", "[z-a]\n")],
+    );
+    let output = brx_cmd(path)
+        .args(["--compare", "v1", "-l", "-f", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{stderr}");
+    assert!(lines[0].starts_with("brx: warning: "), "{stderr}");
+    assert!(lines[0].contains(".gitignore"), "{stderr}");
+    // A file of the commit is named as git names it.
+    assert!(
+        lines[1].starts_with("brx: warning: v1:sub/.gitattributes: line 1: "),
+        "{stderr}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let warnings = report["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{report}");
+    assert_eq!(warnings[0]["kind"], "ignore_rule");
+    assert_eq!(warnings[1]["kind"], "attributes");
+    assert_eq!(warnings[1]["path"], "v1:sub/.gitattributes");
+    assert_eq!(report["change"], 0);
+
+    for args in [
+        &["--compare", "v1"][..],
+        &["--compare", "v1", "--compare", "HEAD"],
+    ] {
+        let strict = brx_cmd(path).args(args).arg("--strict").output().unwrap();
+        assert_eq!(strict.status.code(), Some(3), "{args:?}");
+        let stderr = String::from_utf8(strict.stderr).unwrap();
+        assert!(
+            stderr.ends_with("brx: incomplete scan: 2 warnings\n") || args.len() > 2,
+            "{stderr}"
+        );
+        assert!(stderr.ends_with(" warnings\n"), "{stderr}");
+        let stdout = String::from_utf8(strict.stdout).unwrap();
+        assert!(stdout.contains("lines"), "{stdout}");
+    }
+}
+
+#[test]
+fn comparing_leaves_out_the_repositories_below() {
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n")]) else {
+        return;
+    };
+    let path = dir.path();
+    commit_all(path, 1);
+    // A clone, a submodule or a linked worktree: a directory with a `.git`.
+    write(
+        path,
+        &[
+            ("clone/.git/HEAD", "ref: refs/heads/main\n"),
+            ("clone/lib.rs", "fn a() {}\nfn b() {}\n"),
+            ("deep/module/.git", "gitdir: ../../.git/modules/module\n"),
+            ("deep/module/lib.rs", "fn c() {}\n"),
+            ("deep/own.rs", "fn d() {}\n"),
+        ],
+    );
+    // A scan counts them, as it always did.
+    assert_eq!(json(path, &["-l"])["total"]["lines"], 5);
+    let report = json(path, &["--compare", "HEAD", "-l"]);
+    assert_eq!(report["after"]["total"]["lines"], 2);
+    assert_eq!(report["change"], 1);
+    assert_eq!(report["files"], files(1, 0, 0, 0));
+    assert_eq!(report["changed_files"][0]["path"], "deep/own.rs");
+    let trend = json(path, &["--compare", "HEAD", "--compare", "HEAD"]);
+    assert_eq!(trend["points"][2]["total"], 2);
+}
+
+#[test]
+fn comparing_with_several_commits_is_a_trend() {
+    use serde_json::json;
+
+    let Some(dir) = repository(&[("main.rs", "fn main() {}\n"), ("docs.md", "# x\n")]) else {
+        return;
+    };
+    let path = dir.path();
+    commit_all(path, 9);
+    tag(path, "v1");
+    write(
+        path,
+        &[
+            ("lib.py", "a = 1\nb = 2\nc = 3\n"),
+            ("src/a.rs", "mod a;\n"),
+        ],
+    );
+    commit_all(path, 5);
+    tag(path, "v2");
+    fs::remove_file(path.join("lib.py")).unwrap();
+    write(path, &[("src/b.rs", "mod b;\nmod c;\n")]);
+
+    let id = |name: &str| git_says(path, &["rev-parse", name]);
+    let day = |name: &str| git_says(path, &["log", "-1", "--format=%cs", name]);
+    let report = json(path, &["--compare", "v1", "--compare", "v2"]);
+    assert_eq!(
+        report,
+        json!({
+            "schema_version": 1,
+            "report": "trend",
+            "unit": "lines",
+            "points": [
+                { "reference": "v1", "commit": id("v1"), "date": day("v1"),
+                  "language": "Rust", "total": 1 },
+                { "reference": "v2", "commit": id("v2"), "date": day("v2"),
+                  "language": "Python", "total": 5 },
+                { "reference": null, "commit": null, "date": null,
+                  "language": "Rust", "total": 4 }
+            ]
+        })
+    );
+    // The commits come in the order given, and may repeat.
+    let backwards = json(
+        path,
+        &["--compare", "v2", "--compare", "v1", "--compare", "v2"],
+    );
+    let totals: Vec<_> = backwards["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point["total"].as_u64().unwrap())
+        .collect();
+    assert_eq!(totals, [5, 1, 5, 4]);
+
+    let detailed = json(
+        path,
+        &[
+            "--compare",
+            "v1",
+            "--compare",
+            "v2",
+            "-l",
+            "--unit",
+            "files",
+            "--all-languages",
+        ],
+    );
+    assert_eq!(detailed["unit"], "files");
+    assert_eq!(detailed["warnings"], json!([]));
+    let then = &detailed["points"][1];
+    assert_eq!(
+        (&then["total"], &then["files"], &then["lines"]),
+        (&json!(4), &json!(4), &json!(6))
+    );
+    let languages: Vec<_> = then["languages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().unwrap(),
+                row["files"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(languages, [("Rust", 2), ("Markdown", 1), ("Python", 1)]);
+    // Grouping by directory does not apply to totals.
+    let grouped = json(
+        path,
+        &["--compare", "v1", "--compare", "v2", "--depth", "2"],
+    );
+    assert_eq!(grouped, report);
+    // A trend in one directory reads only what was in it.
+    let inside = json(path, &["--compare", "v1", "--compare", "v2", "src"]);
+    let totals: Vec<_> = inside["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| (point["total"].as_u64().unwrap(), point["language"].as_str()))
+        .collect();
+    assert_eq!(totals, [(0, None), (1, Some("Rust")), (3, Some("Rust"))]);
+
+    let fifth = "█".repeat(4);
+    assert_eq!(
+        text(path, &["--compare", "v1", "--compare", "v2"]),
+        format!(
+            "v1   {}  1 line       {fifth}▊\n\
+             v2   {}  5 lines  +4  {}\n\
+             now              4 lines  -1  {}▎\n",
+            day("v1"),
+            day("v2"),
+            "█".repeat(24),
+            "█".repeat(19)
+        )
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn narrow_terminals_fit_comparisons_and_trends() {
+    let Some(dir) = changed_repository() else {
+        return;
+    };
+    let Some(wide) = text_in_terminal(dir.path(), 200, "--compare v1 -l") else {
+        eprintln!("skipped: script is not installed");
+        return;
+    };
+    assert!(wide.lines().next().unwrap().ends_with("4 →  0"), "{wide}");
+    // The longest label, the change and the narrowest bar.
+    let narrowest = "Python  -4 lines  ".len() + 8;
+    for columns in narrowest..=64 {
+        let stdout = text_in_terminal(dir.path(), columns, "--compare v1 -l").unwrap();
+        let rows: Vec<_> = stdout.lines().take(4).collect();
+        assert!(
+            rows.iter().all(|row| row.chars().count() <= columns),
+            "{columns}: {stdout}"
+        );
+        assert!(
+            rows[0].starts_with("Python  -4 lines  █"),
+            "{columns}: {stdout}"
+        );
+    }
+    let narrow = text_in_terminal(dir.path(), narrowest, "--compare v1 -l").unwrap();
+    let rows: Vec<_> = narrow.lines().take(4).collect();
+    assert!(rows.iter().all(|row| !row.contains('→')), "{narrow}");
+
+    let trend = "--compare v1 --compare HEAD";
+    let wide = text_in_terminal(dir.path(), 200, trend).unwrap();
+    assert_eq!(wide.lines().count(), 3, "{wide}");
+    let narrowest = "HEAD  15 lines      ".len() + 8;
+    for columns in narrowest..=64 {
+        let stdout = text_in_terminal(dir.path(), columns, trend).unwrap();
+        assert_eq!(stdout.lines().count(), 3, "{columns}: {stdout}");
+        for line in stdout.lines() {
+            assert!(line.chars().count() <= columns, "{columns}: {stdout}");
+        }
+    }
+}

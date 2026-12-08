@@ -6,6 +6,7 @@
 
 mod activity;
 mod summary;
+mod tree;
 
 use std::fmt;
 use std::io;
@@ -14,6 +15,7 @@ use std::process::{Command, Stdio};
 
 pub use self::activity::{Activity, recent};
 pub use self::summary::{Changes, GitSummary, summary};
+pub use self::tree::{Blobs, Reference, files, prefix, resolve};
 
 /// Environment variables that point git at one repository whatever
 /// directory it runs in, as `git rev-parse --local-env-vars` lists them.
@@ -44,11 +46,14 @@ pub enum Problem {
     NotARepository,
     /// The repository has no commits yet.
     NoCommits,
+    /// What was given to name a commit names none in the repository.
+    NoSuchCommit,
     /// Git ran and failed.
     Failed {
         /// The git command that failed, such as `git log`.
         command: String,
-        /// The first line git wrote to stderr, or how it exited if none.
+        /// The first line git wrote to stderr that is not a warning, or
+        /// how it exited if none.
         message: String,
     },
 }
@@ -59,10 +64,13 @@ impl fmt::Display for Problem {
             Problem::NotInstalled => f.write_str("git is not installed"),
             Problem::NotARepository => f.write_str("not in a git repository"),
             Problem::NoCommits => f.write_str("no commits yet"),
+            Problem::NoSuchCommit => f.write_str("no such commit"),
             Problem::Failed { command, message } => write!(f, "{command} failed: {message}"),
         }
     }
 }
+
+impl std::error::Error for Problem {}
 
 /// What one git command did.
 struct Run {
@@ -97,38 +105,52 @@ impl Run {
     }
 }
 
-/// Run git with `args` on the repository around `dir`, isolated from any
-/// repository the environment names, and return what it did, failing only
-/// when git could not be started.
-fn git(dir: &Path, args: &[&str]) -> Result<Run, Problem> {
+/// A git command with `args` on the repository around `dir`, isolated from
+/// any repository the environment names and given no input.
+fn command(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
     // Set by a git hook, say, these would have git read the repository they
     // name in place of the one around `dir`.
     for variable in REPOSITORY_VARIABLES {
         git.env_remove(variable);
     }
-    let output = git
-        // Untranslated messages, so `classify` can read them.
-        .env("LC_ALL", "C")
+    // Untranslated messages, so `classify` can read them.
+    git.env("LC_ALL", "C")
         // What `--no-optional-locks` sets, which a git older than 2.15
         // ignores rather than rejects: no incidental index refresh.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
         .args(args)
-        .stdin(Stdio::null())
-        .output();
-    let command = command_name(args);
-    let output = match output {
+        .stdin(Stdio::null());
+    git
+}
+
+/// Why the git command `command` could not be started.
+fn not_started(command: String, error: &io::Error) -> Problem {
+    if error.kind() == io::ErrorKind::NotFound {
+        return Problem::NotInstalled;
+    }
+    let message = error.to_string();
+    Problem::Failed { command, message }
+}
+
+/// Run git with `args` on the repository around `dir`, isolated from any
+/// repository the environment names, and return what it did, failing only
+/// when git could not be started.
+fn git(dir: &Path, args: &[&str]) -> Result<Run, Problem> {
+    complete(command(dir, args), args)
+}
+
+/// Run `git`, a command made of `args`, to its end and return what it did,
+/// failing only when it could not be started.
+fn complete(mut git: Command, args: &[&str]) -> Result<Run, Problem> {
+    let command_name = command_name(args);
+    let output = match git.output() {
         Ok(output) => output,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(Problem::NotInstalled);
-        }
-        Err(error) => {
-            let message = error.to_string();
-            return Err(Problem::Failed { command, message });
-        }
+        Err(error) => return Err(not_started(command_name, &error)),
     };
+    let command = command_name;
     Ok(Run {
         command,
         code: output.status.code(),
@@ -155,7 +177,16 @@ fn classify(command: &str, code: Option<i32>, stderr: &str) -> Problem {
     if stderr.contains("not a git repository") {
         return Problem::NotARepository;
     }
-    let line = stderr.lines().map(str::trim).find(|line| !line.is_empty());
+    // The reason, past any warning git gave before it.
+    let lines = || {
+        stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    let line = lines()
+        .find(|line| !line.starts_with("warning: "))
+        .or_else(|| lines().next());
     let message = match (line, code) {
         (Some(line), _) => line.to_owned(),
         (None, Some(code)) => format!("exit status {code}"),
@@ -183,14 +214,21 @@ fn probe(dir: &Path, extra: &[&str]) -> Result<String, Problem> {
 /// `dir` with the global options `options`, or `None` before the first
 /// commit.
 fn head(dir: &Path, options: &[&str]) -> Result<Option<String>, Problem> {
-    let args = [options, &["rev-parse", "--verify", "--quiet", "HEAD"]].concat();
+    revision(dir, options, "HEAD")
+}
+
+/// The id of the object `name` names in the repository git finds from
+/// `dir` with the global options `options`, or `None` when it names none.
+/// A `name` git would take for an option must not get here.
+fn revision(dir: &Path, options: &[&str], name: &str) -> Result<Option<String>, Problem> {
+    let args = [options, &["rev-parse", "--verify", "--quiet", name]].concat();
     let run = git(dir, &args)?;
     head_from(&run)
 }
 
-/// What `git rev-parse --verify --quiet HEAD` says of HEAD: the commit it
-/// points at, or `None` when it exits 1 having said nothing, as it does on
-/// an unborn branch.
+/// What `git rev-parse --verify --quiet` says of the name it was given:
+/// the object it names, or `None` when it exits 1 having said nothing, as
+/// it does for HEAD on an unborn branch.
 fn head_from(run: &Run) -> Result<Option<String>, Problem> {
     match run.code {
         Some(0) => Ok(run.stdout.lines().next().map(|id| id.trim().to_owned())),
@@ -246,7 +284,7 @@ fn day(seconds: u64) -> String {
 /// Building real repositories for the tests of this module and its
 /// submodules.
 #[cfg(test)]
-mod fixture {
+pub(crate) mod fixture {
     use std::fs;
     use std::io;
     use std::path::Path;
@@ -372,11 +410,24 @@ mod tests {
                 message: String::from("fatal: detected dubious ownership in repository at '/x'"),
             }
         );
+        // A warning that comes first is not why git failed.
+        let warned = "warning: lazy fetching disabled\nfatal: could not fetch\n";
+        assert_eq!(
+            classify("git ls-tree", Some(128), warned),
+            Problem::Failed {
+                command: String::from("git ls-tree"),
+                message: String::from("fatal: could not fetch"),
+            }
+        );
         let failed = |code| match classify("git log", code, " \n") {
             Problem::Failed { message, .. } => message,
             problem => panic!("{problem:?}"),
         };
         assert_eq!(failed(Some(3)), "exit status 3");
+        let only_warned = classify("git log", Some(1), "warning: odd\n");
+        assert!(
+            matches!(only_warned, Problem::Failed { message, .. } if message == "warning: odd")
+        );
         assert_eq!(failed(None), "killed by a signal");
     }
 
@@ -417,6 +468,7 @@ mod tests {
             "not in a git repository"
         );
         assert_eq!(Problem::NoCommits.to_string(), "no commits yet");
+        assert_eq!(Problem::NoSuchCommit.to_string(), "no such commit");
         let failed = Problem::Failed {
             command: String::from("git log"),
             message: String::from("fatal: bad"),

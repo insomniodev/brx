@@ -44,6 +44,11 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["group_by", "depth", "projects", "git", "activity"])]
     pub repos: bool,
 
+    /// Show what changed since the commit REF names, such as a tag, a
+    /// branch or HEAD~10, instead; repeat it for the totals at each commit.
+    #[arg(long, value_name = "REF", conflicts_with_all = ["repos", "projects", "git", "activity"])]
+    pub compare: Vec<String>,
+
     /// Also scan hidden files and directories.
     #[arg(long)]
     pub hidden: bool,
@@ -99,6 +104,7 @@ impl Default for Args {
             group_by: None,
             depth: None,
             repos: false,
+            compare: Vec::new(),
             hidden: false,
             no_ignore: false,
             include: Vec::new(),

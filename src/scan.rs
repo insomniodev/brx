@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -34,6 +35,10 @@ pub struct ScanOptions {
     /// Group counts by the directories this many levels below the root,
     /// rather than all under `.`.
     pub depth: Option<usize>,
+    /// Leave out the directories below the root that are git repositories
+    /// or working trees of their own, such as submodules: those with a
+    /// `.git` in them.
+    pub skip_repositories: bool,
 }
 
 /// Totals for a set of files.
@@ -199,6 +204,21 @@ fn lossy<S: Serializer>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, 
     }
 }
 
+/// One counted file, as a comparison needs it.
+#[derive(Debug, Clone)]
+pub(crate) struct Measured {
+    /// The file's path below the root, `/`-separated.
+    pub path: String,
+    /// The file's language.
+    pub language: &'static Language,
+    /// Whether the file counts as code.
+    pub code: bool,
+    /// The file's totals.
+    pub stats: Stats,
+    /// A hash of the file's contents, equal for equal contents.
+    pub hash: u64,
+}
+
 /// Everything a walk found.
 #[derive(Debug, Clone, Default)]
 pub struct Scan {
@@ -213,20 +233,33 @@ pub struct Scan {
     pub warnings: Vec<Warning>,
     /// Files that may show a project, such as manifests, lock files and
     /// license files, outside vendored directories: relative to the root,
-    /// sorted and each once.
+    /// sorted and each once. The scan of a commit keeps none.
     pub project_files: Vec<PathBuf>,
 }
 
 /// Walk `root` on several threads as `options` say, skipping `.git`
 /// directories, and tally every recognized file that classification keeps.
 pub fn scan(root: &Path, options: &ScanOptions) -> Result<Scan, Error> {
+    walk(root, options, false).map(|(scan, _)| scan)
+}
+
+/// Scan `root` as [`scan`] does and, with `keep_files`, also return each
+/// counted file, sorted by path, with a hash of its contents.
+pub(crate) fn walk(
+    root: &Path,
+    options: &ScanOptions,
+    keep_files: bool,
+) -> Result<(Scan, Vec<Measured>), Error> {
     let mut builder = WalkBuilder::new(root);
+    let skip_repositories = options.skip_repositories;
     // Honor `.gitignore` even when `root` is not inside a git repository.
     builder
         .require_git(false)
         .hidden(!options.hidden)
         .overrides(overrides(root, options)?)
-        .filter_entry(|entry| entry.file_name() != ".git");
+        .filter_entry(move |entry| {
+            entry.file_name() != ".git" && !(skip_repositories && is_repository(entry))
+        });
     if options.no_ignore {
         builder
             .ignore(false)
@@ -240,6 +273,7 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<Scan, Error> {
         root,
         depth: options.depth,
         attributes: Attributes::new(root),
+        keep_files,
     };
     let shared = Mutex::new(Tally::default());
     builder.build_parallel().visit(&mut VisitorBuilder {
@@ -254,12 +288,20 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<Scan, Error> {
         warning.kind = WarningKind::Attributes;
         tally.warnings.push(warning);
     }
-    Ok(tally.into_scan())
+    Ok(tally.into_parts())
+}
+
+/// Whether `entry` is a directory below the root that holds a `.git`: a
+/// repository or a working tree of its own.
+fn is_repository(entry: &DirEntry) -> bool {
+    entry.depth() > 0
+        && entry.file_type().is_some_and(|t| t.is_dir())
+        && entry.path().join(".git").symlink_metadata().is_ok()
 }
 
 /// The walker's overrides for `include` and `exclude`: the latter added last,
 /// so that they win.
-fn overrides(root: &Path, options: &ScanOptions) -> Result<Override, Error> {
+pub(crate) fn overrides(root: &Path, options: &ScanOptions) -> Result<Override, Error> {
     let mut builder = OverrideBuilder::new(root);
     let globs = options.include.iter().map(|glob| (glob, glob.clone()));
     let negated = options
@@ -294,12 +336,23 @@ struct Context<'a> {
     depth: Option<usize>,
     /// The `.gitattributes` rules under `root`.
     attributes: Attributes,
+    /// Whether to keep each counted file, with a hash of its contents.
+    keep_files: bool,
 }
 
 /// What became of one file.
-enum Outcome {
-    /// It was counted for this language, as code or not.
-    Counted(&'static Language, bool, Stats),
+pub(crate) enum Outcome {
+    /// It was counted.
+    Counted {
+        /// Its language.
+        language: &'static Language,
+        /// Whether it counts as code.
+        code: bool,
+        /// Its totals.
+        stats: Stats,
+        /// A hash of its contents, when asked for, else 0.
+        hash: u64,
+    },
     /// It matched no known language.
     Unrecognized,
     /// It was left out whatever its language.
@@ -312,12 +365,14 @@ type Key = (String, &'static str, bool);
 
 /// Running totals, kept per thread and merged when each thread finishes.
 #[derive(Default)]
-struct Tally {
+pub(crate) struct Tally {
     totals: HashMap<Key, (&'static Language, Stats)>,
     unrecognized: u64,
     skipped: Skipped,
-    warnings: Vec<Warning>,
+    /// Problems met so far, in any order.
+    pub warnings: Vec<Warning>,
     project_files: Vec<PathBuf>,
+    files: Vec<Measured>,
 }
 
 impl Tally {
@@ -337,22 +392,55 @@ impl Tally {
         }
         let path = entry.path();
         let relative = path.strip_prefix(context.root).unwrap_or(path);
+        let overrides = context.attributes.lookup(path);
         // Dependencies bring manifests of their own, which are not projects.
-        if project::is_project_file(entry.file_name())
-            && !is_vendored(relative, &context.attributes.lookup(path))
-        {
+        if project::is_project_file(entry.file_name()) && !is_vendored(relative, &overrides) {
             self.project_files.push(relative.to_path_buf());
         }
-        match measure(path, relative, &context.attributes) {
-            Ok(Outcome::Counted(language, code, stats)) => {
-                let group = group(relative, context.depth);
-                self.add((group, language.name, code), language, stats);
-            }
-            Ok(Outcome::Unrecognized) => self.unrecognized += 1,
-            Ok(Outcome::Skipped(why)) => self.skipped.add(why),
+        let measured = measure(relative, &overrides, context.keep_files, || {
+            File::open(path)
+        });
+        match measured {
+            Ok(outcome) => self.count(relative, outcome, context.depth, context.keep_files),
             Err(error) => self
                 .warnings
                 .push(Warning::unreadable(entry.into_path(), &error)),
+        }
+    }
+
+    /// Count the file `relative` to the root for what became of it, in its
+    /// group `depth` levels deep, keeping it too with `keep_file`.
+    pub fn count(
+        &mut self,
+        relative: &Path,
+        outcome: Outcome,
+        depth: Option<usize>,
+        keep_file: bool,
+    ) {
+        match outcome {
+            Outcome::Counted {
+                language,
+                code,
+                stats,
+                hash,
+            } => {
+                self.add(
+                    (group(relative, depth), language.name, code),
+                    language,
+                    stats,
+                );
+                if keep_file {
+                    self.files.push(Measured {
+                        path: slash(relative),
+                        language,
+                        code,
+                        stats,
+                        hash,
+                    });
+                }
+            }
+            Outcome::Unrecognized => self.unrecognized += 1,
+            Outcome::Skipped(why) => self.skipped.add(why),
         }
     }
 
@@ -374,14 +462,23 @@ impl Tally {
         self.skipped.merge(other.skipped);
         self.warnings.extend(other.warnings);
         self.project_files.extend(other.project_files);
+        self.files.extend(other.files);
     }
 
     /// Consume the finished tally and turn it into the public result.
-    fn into_scan(mut self) -> Scan {
+    #[cfg(test)]
+    fn into_scan(self) -> Scan {
+        self.into_parts().0
+    }
+
+    /// Consume the finished tally and turn it into the public result and
+    /// the files it kept, sorted by path.
+    pub fn into_parts(mut self) -> (Scan, Vec<Measured>) {
         // Threads finish in any order; sort so results print the same every run.
         self.warnings.sort();
         self.project_files.sort();
         self.project_files.dedup();
+        self.files.sort_by(|a, b| a.path.cmp(&b.path));
         let mut counts: Vec<_> = self
             .totals
             .into_iter()
@@ -396,14 +493,26 @@ impl Tally {
             let key = |c: &Count| (c.group.clone(), c.language.name, !c.code);
             key(a).cmp(&key(b))
         });
-        Scan {
+        let scan = Scan {
             counts,
             unrecognized: self.unrecognized,
             skipped: self.skipped,
             warnings: self.warnings,
             project_files: self.project_files,
-        }
+        };
+        (scan, self.files)
     }
+}
+
+/// The path `relative` to the root with its components joined by `/`.
+fn slash(relative: &Path) -> String {
+    let names = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy()),
+            _ => None,
+        });
+    names.collect::<Vec<_>>().join("/")
 }
 
 /// The group a file at `relative` belongs to: up to `depth` of its parent
@@ -470,12 +579,18 @@ impl Drop for Visitor<'_> {
     }
 }
 
-/// Classify the file at `path`, `relative` to the root, and measure it if it
-/// is kept and recognized. Only a file whose name or `.gitattributes` could
-/// give it a language is opened, and only one sample of it is inspected.
-fn measure(path: &Path, relative: &Path, attributes: &Attributes) -> io::Result<Outcome> {
-    let overrides = attributes.lookup(path);
-    if is_vendored(relative, &overrides) {
+/// Classify the file `relative` to the root, whose `.gitattributes`
+/// `overrides` are given, and measure it if it is kept and recognized,
+/// hashing its contents too when `hashed`. Only a file whose name or
+/// overrides could give it a language is opened, with `open`, and only one
+/// sample of it is inspected.
+pub(crate) fn measure<R: Read>(
+    relative: &Path,
+    overrides: &Overrides,
+    hashed: bool,
+    open: impl FnOnce() -> io::Result<R>,
+) -> io::Result<Outcome> {
+    if is_vendored(relative, overrides) {
         return Ok(Outcome::Skipped(Skip::Vendored));
     }
     if overrides.documentation == Some(true) {
@@ -491,57 +606,78 @@ fn measure(path: &Path, relative: &Path, attributes: &Attributes) -> io::Result<
     }
     // A language `.gitattributes` names that brx does not know is no override.
     let forced = overrides.language.as_deref().and_then(language::named);
-    if forced.is_none() && !language::may_identify(path) {
+    if forced.is_none() && !language::may_identify(relative) {
         return Ok(Outcome::Unrecognized);
     }
 
-    let mut reader = BufReader::with_capacity(64 * 1024, File::open(path)?);
-    let sample = fill(&mut reader)?;
-    let sample = &sample[..sample.len().min(SAMPLE_LEN)];
+    let mut reader = open()?;
+    let mut sample = [0u8; SAMPLE_LEN];
+    let filled = fill(&mut reader, &mut sample)?;
+    let sample = &sample[..filled];
     if classify::is_binary(sample) {
         return Ok(Outcome::Skipped(Skip::Binary));
     }
     if generated(sample) {
         return Ok(Outcome::Skipped(Skip::Generated));
     }
-    let Some(language) = forced.or_else(|| language::identify(path, sample)) else {
+    let Some(language) = forced.or_else(|| language::identify(relative, sample)) else {
         return Ok(Outcome::Unrecognized);
     };
     let code = overrides
         .detectable
         .unwrap_or_else(|| language.kind.is_code());
-    let (lines, bytes) = count_lines(reader)?;
+    let mut hasher = hashed.then(DefaultHasher::new);
+    let mut digest = |chunk: &[u8]| {
+        if let Some(hasher) = &mut hasher {
+            hasher.write(chunk);
+        }
+    };
+    let (lines, bytes) = if filled < SAMPLE_LEN {
+        // The sample is the whole file: nothing is left to read.
+        count_lines(sample, &mut digest)?
+    } else {
+        count_lines(sample.chain(reader), &mut digest)?
+    };
     let stats = Stats {
         files: 1,
         lines,
         bytes,
     };
-    Ok(Outcome::Counted(language, code, stats))
+    Ok(Outcome::Counted {
+        language,
+        code,
+        stats,
+        hash: hasher.map_or(0, |hasher| hasher.finish()),
+    })
 }
 
 /// Whether the file `relative` to the root is vendored: as its
 /// `.gitattributes` `overrides` say, else by its directories.
-fn is_vendored(relative: &Path, overrides: &Overrides) -> bool {
+pub(crate) fn is_vendored(relative: &Path, overrides: &Overrides) -> bool {
     overrides
         .vendored
         .unwrap_or_else(|| classify::is_vendored(relative))
 }
 
-/// Fill `reader`'s buffer, without consuming it, retrying an interrupted read.
-fn fill(reader: &mut BufReader<File>) -> io::Result<&[u8]> {
-    loop {
-        match reader.fill_buf() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            // Reborrowing here, rather than returning the first result,
-            // keeps the borrow checker content with the loop.
-            Ok(_) => return reader.fill_buf(),
+/// Read from `reader` until `buffer` is full or the input ends, retrying an
+/// interrupted read, and return how many bytes were read: fewer than
+/// `buffer` holds only at the end of the input.
+fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
+    Ok(filled)
 }
 
-/// Count lines and bytes; a final line without a trailing newline still counts.
-fn count_lines(mut reader: impl Read) -> io::Result<(u64, u64)> {
+/// Count lines and bytes, handing each chunk read to `digest`; a final line
+/// without a trailing newline still counts.
+fn count_lines(mut reader: impl Read, digest: &mut impl FnMut(&[u8])) -> io::Result<(u64, u64)> {
     let mut buffer = [0u8; 64 * 1024];
     let (mut lines, mut bytes) = (0u64, 0u64);
     let mut last = b'\n';
@@ -556,6 +692,7 @@ fn count_lines(mut reader: impl Read) -> io::Result<(u64, u64)> {
         lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
         bytes += read as u64;
         last = chunk[read - 1];
+        digest(chunk);
     }
     if last != b'\n' {
         lines += 1;
@@ -581,10 +718,107 @@ mod tests {
 
     #[test]
     fn counts_lines_with_and_without_trailing_newline() {
-        assert_eq!(count_lines(&b""[..]).unwrap(), (0, 0));
-        assert_eq!(count_lines(&b"a\nb\n"[..]).unwrap(), (2, 4));
-        assert_eq!(count_lines(&b"a\nb"[..]).unwrap(), (2, 3));
-        assert_eq!(count_lines(&b"\n\n"[..]).unwrap(), (2, 2));
+        let count = |bytes: &[u8]| count_lines(bytes, &mut |_| {}).unwrap();
+        assert_eq!(count(b""), (0, 0));
+        assert_eq!(count(b"a\nb\n"), (2, 4));
+        assert_eq!(count(b"a\nb"), (2, 3));
+        assert_eq!(count(b"\n\n"), (2, 2));
+    }
+
+    /// A reader that hands out `bytes` at most `step` at a time, as a pipe may.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        step: usize,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.step.min(buffer.len()).min(self.bytes.len());
+            buffer[..read].copy_from_slice(&self.bytes[..read]);
+            self.bytes = &self.bytes[read..];
+            Ok(read)
+        }
+    }
+
+    /// What `measure` makes of a file named `name` holding `bytes`, read
+    /// `step` bytes at a time.
+    fn measured(name: &str, bytes: &[u8], step: usize) -> Outcome {
+        let open = || Ok(Trickle { bytes, step });
+        measure(Path::new(name), &Overrides::default(), true, open).unwrap()
+    }
+
+    #[test]
+    fn measuring_does_not_depend_on_how_the_content_arrives() {
+        // Longer than the sample, with what marks it generated late in the
+        // sample's first lines and its last line unfinished.
+        let mut long = b"// one\n// Code generated by x. DO NOT EDIT.\n".to_vec();
+        long.extend(b"fn main() {}\n".repeat(2_000));
+        long.extend(b"// end");
+        let binary = [b"fn main() {}\n".repeat(500), vec![0]].concat();
+        let contents: [(&str, &[u8]); 4] = [
+            ("a.rs", b"fn main() {}\n"),
+            ("b.rs", &b"fn main() {}\n".repeat(2_000)),
+            ("c.go", &long),
+            ("d.rs", &binary),
+        ];
+        for (name, bytes) in contents {
+            let whole = measured(name, bytes, usize::MAX);
+            for step in [1, 7, 4096, SAMPLE_LEN, SAMPLE_LEN + 1] {
+                let trickled = measured(name, bytes, step);
+                match (&whole, &trickled) {
+                    (
+                        Outcome::Counted {
+                            stats,
+                            hash,
+                            language,
+                            ..
+                        },
+                        Outcome::Counted {
+                            stats: other,
+                            hash: other_hash,
+                            language: other_language,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(stats, other, "{name} by {step}");
+                        assert_eq!(hash, other_hash, "{name} by {step}");
+                        assert_eq!(language.name, other_language.name);
+                        assert_eq!(stats.bytes, bytes.len() as u64);
+                    }
+                    (Outcome::Skipped(why), Outcome::Skipped(other)) => assert_eq!(why, other),
+                    _ => panic!("{name} by {step} differs"),
+                }
+            }
+        }
+        assert!(matches!(
+            measured("a.rs", b"x\n", 1),
+            Outcome::Counted { .. }
+        ));
+        assert!(matches!(
+            measured("c.go", &long, 1),
+            Outcome::Skipped(Skip::Generated)
+        ));
+        assert!(matches!(
+            measured("d.rs", &binary, 1),
+            Outcome::Skipped(Skip::Binary)
+        ));
+    }
+
+    #[test]
+    fn equal_contents_hash_alike_and_different_ones_apart() {
+        let hash = |bytes: &[u8]| match measured("a.rs", bytes, usize::MAX) {
+            Outcome::Counted { hash, .. } => hash,
+            _ => panic!("not counted"),
+        };
+        assert_eq!(hash(b"fn a() {}\n"), hash(b"fn a() {}\n"));
+        assert_ne!(hash(b"fn a() {}\n"), hash(b"fn b() {}\n"));
+        let unhashed = measure(Path::new("a.rs"), &Overrides::default(), false, || {
+            Ok(&b"fn a() {}\n"[..])
+        });
+        assert!(matches!(
+            unhashed.unwrap(),
+            Outcome::Counted { hash: 0, .. }
+        ));
     }
 
     #[test]

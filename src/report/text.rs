@@ -4,7 +4,8 @@ use std::io::{self, Write};
 
 use unicode_width::UnicodeWidthStr;
 
-use super::{Breakdown, ProjectRow, Report, Workspace};
+use super::compare::{ChangeBreakdown, difference};
+use super::{Breakdown, Delta, ProjectRow, Report, Trend, Workspace, percent};
 use crate::cli::Unit;
 use crate::git::{Activity, GitSummary};
 use crate::scan::Stats;
@@ -96,7 +97,7 @@ pub fn write_text(report: &Report, width: Option<usize>, out: &mut impl Write) -
         if let Some(activity) = &report.activity {
             write_activity(activity, label_width, bar_width, width, out)?;
         }
-        write_labeled(&git, label_width, width, out)?;
+        write_labeled(&git, label_width, LABEL_WIDTH, width, out)?;
     }
     if let Some(projects) = &report.projects {
         writeln!(out)?;
@@ -241,17 +242,18 @@ fn git_lines(git: &GitSummary) -> Vec<(&'static str, String)> {
 }
 
 /// Print each label and what follows it on a line of its own, the latter
-/// `label_width` characters in, or nearer when that keeps every line within
-/// `width`.
+/// `label_width` characters in, or `nearest` when that keeps every line
+/// within `width`.
 fn write_labeled(
     lines: &[(&str, String)],
     label_width: usize,
+    nearest: usize,
     width: usize,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let widest = lines.iter().map(|(_, text)| text.width()).max();
     let label_width = match widest {
-        Some(widest) if label_width + widest > width => LABEL_WIDTH,
+        Some(widest) if label_width + widest > width => nearest.min(label_width),
         _ => label_width,
     };
     for (label, text) in lines {
@@ -273,6 +275,7 @@ fn write_projects(
         return write_labeled(
             &[("Projects", String::from("none"))],
             label_width,
+            LABEL_WIDTH,
             width,
             out,
         );
@@ -318,7 +321,7 @@ fn write_projects(
         .enumerate()
         .map(|(i, line)| (if i == 0 { "Projects" } else { "" }, line))
         .collect();
-    write_labeled(&labeled, label_width, width, out)
+    write_labeled(&labeled, label_width, LABEL_WIDTH, width, out)
 }
 
 /// Print the workspace overview for a terminal: each repository's path,
@@ -368,6 +371,200 @@ pub fn write_workspace_text(
     Ok(())
 }
 
+/// One line of a comparison, whatever it is broken down by.
+struct Change<'d> {
+    /// The language's name or the directory's path.
+    label: &'d str,
+    /// How much it grew, in the comparison's unit.
+    change: i64,
+    /// What it measured at the commit and measures now, in a detailed
+    /// comparison.
+    sides: Option<(u64, u64)>,
+}
+
+/// The lines of `delta`'s breakdown, largest change first.
+fn changes(delta: &Delta) -> Vec<Change<'_>> {
+    let sides = |before: &Stats, after: &Stats| {
+        let measured = |stats: &Stats| match delta.unit {
+            Unit::Lines => stats.lines,
+            Unit::Bytes => stats.bytes,
+            Unit::Files => stats.files,
+        };
+        (measured(before), measured(after))
+    };
+    match &delta.breakdown {
+        ChangeBreakdown::Languages(rows) => rows
+            .iter()
+            .map(|row| Change {
+                label: row.name,
+                change: row.change,
+                sides: row.detail.as_ref().map(|d| sides(&d.before, &d.after)),
+            })
+            .collect(),
+        ChangeBreakdown::Directories { rows, .. } => rows
+            .iter()
+            .map(|row| Change {
+                label: &row.path,
+                change: row.change,
+                sides: row.detail.as_ref().map(|d| sides(&d.before, &d.after)),
+            })
+            .collect(),
+    }
+}
+
+/// Print the comparison for a terminal: how much each language or
+/// directory changed, with a bar for its share of all that changed, then
+/// the commit compared with, the change in all and how many files changed.
+/// A detailed comparison adds what each row measured at the commit and now,
+/// which is left out when a line would not fit in `width` characters, as
+/// part of the bars is after that; the closing lines then start nearer the
+/// left edge when that makes them fit.
+pub fn write_delta_text(
+    delta: &Delta,
+    width: Option<usize>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let width = width.unwrap_or(usize::MAX);
+    let rows = changes(delta);
+    let sections = delta_sections(delta);
+    // The rows and the lines after them share one column of labels.
+    let labels = rows.iter().map(|row| row.label.width());
+    let labels = labels.chain(sections.iter().map(|(label, _)| label.len()));
+    let label_width = labels.max().unwrap_or(0);
+    if rows.is_empty() {
+        writeln!(out, "No recognized source files.")?;
+    }
+    let unit = unit_word(delta.unit);
+    let widest = |text: &dyn Fn(&Change) -> String| {
+        let widths = rows.iter().map(|row| text(row).len());
+        widths.max().unwrap_or(0)
+    };
+    let number_width = widest(&|row| signed(row.change));
+    let fixed = label_width + "  ".len() + count_width(number_width) + "  ".len();
+    let bar_width = width.saturating_sub(fixed).clamp(MIN_BAR_WIDTH, BAR_WIDTH);
+    let side = |row: &Change, pick: fn((u64, u64)) -> u64| row.sides.map(pick).map(grouped);
+    let (before_width, after_width) = (
+        widest(&|row| side(row, |sides| sides.0).unwrap_or_default()),
+        widest(&|row| side(row, |sides| sides.1).unwrap_or_default()),
+    );
+    let sides = "  ".len() + before_width + " → ".width() + after_width;
+    let sides_fit = fixed + BAR_WIDTH + sides <= width;
+    let all = rows.iter().map(|row| row.change.unsigned_abs());
+    let all = all.fold(0u64, u64::saturating_add);
+    for row in &rows {
+        let share = percent(row.change.unsigned_abs(), all);
+        let mut line = format!(
+            "{}  {}  {:<bar_width$}",
+            pad(row.label, label_width),
+            signed_count(row.change, number_width, unit),
+            bar(share, bar_width)
+        );
+        if let (Some((before, after)), true) = (row.sides, sides_fit) {
+            let (before, after) = (grouped(before), grouped(after));
+            line += &format!("  {before:>before_width$} → {after:>after_width$}");
+        }
+        writeln!(out, "{}", line.trim_end())?;
+    }
+    writeln!(out)?;
+    let nearest = sections.iter().map(|(label, _)| label.len()).max();
+    let nearest = nearest.unwrap_or(0) + "  ".len();
+    write_labeled(&sections, label_width + "  ".len(), nearest, width, out)
+}
+
+/// The lines after a comparison's rows, as labels and what follows them:
+/// the commit, the change in all, and how many files changed.
+fn delta_sections(delta: &Delta) -> Vec<(&'static str, String)> {
+    let reference = &delta.reference;
+    let id = &reference.commit[..reference.commit.len().min(7)];
+    // An id that names itself is said once.
+    let named = !reference.name.is_empty() && reference.commit.starts_with(&reference.name);
+    let since = match named {
+        true => format!("{id}, {}", reference.date),
+        false => format!("{} at {id}, {}", reference.name, reference.date),
+    };
+    let unit = unit_word(delta.unit);
+    let mut total = signed_count(delta.change, 0, unit).trim_end().to_owned();
+    if let Some(detail) = &delta.detail {
+        let measured = |stats: &Stats| match delta.unit {
+            Unit::Lines => stats.lines,
+            Unit::Bytes => stats.bytes,
+            Unit::Files => stats.files,
+        };
+        let before = grouped(measured(&detail.before.total));
+        let after = grouped(measured(&detail.after.total));
+        total += &format!(", {before} → {after}");
+    }
+    let files = [
+        (delta.files.added, "added"),
+        (delta.files.removed, "removed"),
+        (delta.files.modified, "modified"),
+        (delta.files.renamed, "renamed"),
+    ];
+    let files: Vec<_> = files
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, how)| format!("{} {how}", grouped(*n)))
+        .collect();
+    let files = match files.is_empty() {
+        true => String::from("none changed"),
+        false => files.join(", "),
+    };
+    vec![("Since", since), ("Total", total), ("Files", files)]
+}
+
+/// Print the trend for a terminal: for each commit, then for the directory
+/// as it is now, its name, the day of the commit, its total, how much that
+/// is over the line before, and a bar scaled to the largest total. The
+/// bars narrow, and then the days are left out, when a line would not fit
+/// in `width` characters.
+pub fn write_trend_text(
+    trend: &Trend,
+    width: Option<usize>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let points = &trend.points;
+    let label = |i: usize| points[i].reference.as_deref().unwrap_or("now");
+    let date = |i: usize| points[i].date.as_deref().unwrap_or("");
+    let change = |i: usize| match i.checked_sub(1) {
+        Some(before) => signed(difference(points[before].total, points[i].total)),
+        None => String::new(),
+    };
+    let widest = |text: &dyn Fn(usize) -> String| {
+        let widths = (0..points.len()).map(|i| text(i).width());
+        widths.max().unwrap_or(0)
+    };
+    let label_width = widest(&|i| label(i).to_owned());
+    let date_width = widest(&|i| date(i).to_owned());
+    let total_width = widest(&|i| grouped(points[i].total));
+    let change_width = widest(&change);
+    let largest = points.iter().map(|point| point.total).max().unwrap_or(0);
+    let fixed = |dates: bool| {
+        let dates = if dates { date_width + "  ".len() } else { 0 };
+        let total = count_width(total_width) + "  ".len();
+        label_width + "  ".len() + dates + total + change_width + "  ".len()
+    };
+    let dates = width.is_none_or(|width| fixed(true) + MIN_BAR_WIDTH <= width);
+    let bar_width = width
+        .unwrap_or(usize::MAX)
+        .saturating_sub(fixed(dates))
+        .clamp(MIN_BAR_WIDTH, BAR_WIDTH);
+    let unit = unit_word(trend.unit);
+    for (i, point) in points.iter().enumerate() {
+        let mut line = pad(label(i), label_width);
+        if dates {
+            line += &format!("  {}", pad(date(i), date_width));
+        }
+        line += &format!(
+            "  {}  {:>change_width$}  {}",
+            count(point.total, total_width, unit),
+            change(i),
+            bar(percent(point.total, largest), bar_width)
+        );
+        writeln!(out, "{}", line.trim_end())?;
+    }
+    Ok(())
+}
+
 /// `text` followed by spaces to fill `width` terminal columns.
 fn pad(text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
@@ -397,6 +594,28 @@ fn count(n: u64, width: usize, unit: &str) -> String {
         format!("{unit}s")
     };
     format!("{:>width$} {unit}", grouped(n))
+}
+
+/// Write `n` grouped, with its sign unless it is zero.
+fn signed(n: i64) -> String {
+    let sign = match n {
+        0 => "",
+        1.. => "+",
+        _ => "-",
+    };
+    format!("{sign}{}", grouped(n.unsigned_abs()))
+}
+
+/// Write `n` signed and right-aligned to `width`, followed by `unit`, made
+/// plural unless it is one more or one less, and padded so the columns
+/// after it stay aligned.
+fn signed_count(n: i64, width: usize, unit: &str) -> String {
+    let unit = if n.unsigned_abs() == 1 {
+        format!("{unit} ")
+    } else {
+        format!("{unit}s")
+    };
+    format!("{:>width$} {unit}", signed(n))
 }
 
 /// Write `n` grouped, followed by `unit`, made plural unless `n` is 1.
@@ -437,10 +656,11 @@ fn bar(percent: f64, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::Changes;
+    use crate::compare::Comparison;
+    use crate::git::{Changes, Reference};
     use crate::language;
     use crate::project::{Ecosystem, Fact, Project};
-    use crate::report::{RepositoryRow, Selection};
+    use crate::report::{RepositoryRow, Selection, TrendPoint};
     use crate::scan::{Count, Scan};
 
     /// A count for `name` in `group` with one file of `lines` lines.
@@ -880,6 +1100,295 @@ mod tests {
              b      Python      1 line\n\
              empty              0 lines\n"
         );
+    }
+
+    /// The comparison of `before` with `after`, since the commit `v1`.
+    fn delta(before: Vec<Count>, after: Vec<Count>, unit: Unit, detailed: bool) -> Delta {
+        let comparison = Comparison {
+            reference: reference("v1"),
+            before: scan(before),
+            after: scan(after),
+            changes: Vec::new(),
+        };
+        let selection = Selection {
+            unit,
+            ..Selection::default()
+        };
+        Delta::new(&comparison, &selection, None, detailed)
+    }
+
+    /// The commit `1a2b3c4d5e`, made on 2026-11-28 and given as `name`.
+    fn reference(name: &str) -> Reference {
+        Reference {
+            name: name.to_owned(),
+            commit: String::from("1a2b3c4d5e"),
+            date: String::from("2026-11-28"),
+        }
+    }
+
+    /// The text of `delta` in lines `width` characters wide, if given.
+    fn delta_text(delta: &Delta, width: Option<usize>) -> String {
+        let mut out = Vec::new();
+        write_delta_text(delta, width, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Rust grown by 1,500 lines, Python shrunk by 500 and C unchanged.
+    fn grown(unit: Unit, detailed: bool) -> Delta {
+        delta(
+            vec![
+                found(".", "Rust", 10_500),
+                found(".", "Python", 501),
+                found(".", "C", 7),
+            ],
+            vec![
+                found(".", "Rust", 12_000),
+                found(".", "Python", 1),
+                found(".", "C", 7),
+            ],
+            unit,
+            detailed,
+        )
+    }
+
+    #[test]
+    fn a_comparison_signs_each_change_and_draws_its_share() {
+        let quarter = "█".repeat(BAR_WIDTH / 4);
+        assert_eq!(
+            delta_text(&grown(Unit::Lines, false), None),
+            format!(
+                "Rust    +1,500 lines  {}\n\
+                 Python    -500 lines  {quarter}\n\
+                 C            0 lines\n\
+                 \n\
+                 Since   v1 at 1a2b3c4, 2026-11-28\n\
+                 Total   +1,000 lines\n\
+                 Files   none changed\n",
+                quarter.repeat(3)
+            )
+        );
+    }
+
+    #[test]
+    fn the_closing_lines_start_nearer_when_the_labels_are_too_wide() {
+        let mut delta = delta(
+            vec![found(".", "Rust", 1)],
+            vec![found(".", "Rust", 3)],
+            Unit::Lines,
+            false,
+        );
+        if let ChangeBreakdown::Languages(rows) = &mut delta.breakdown {
+            rows[0].name = "A language with a long name";
+        }
+        let since = "v1 at 1a2b3c4, 2026-11-28";
+        // Under the bars while that fits, as far as the widest label.
+        let width = "A language with a long name  ".len() + since.len();
+        let text = delta_text(&delta, Some(width));
+        assert!(
+            text.contains(&format!("\nSince{}{since}\n", " ".repeat(24))),
+            "{text}"
+        );
+        let text = delta_text(&delta, Some(width - 1));
+        assert!(
+            text.ends_with(&format!(
+                "\n\nSince  {since}\nTotal  +2 lines\nFiles  none changed\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.starts_with("A language with a long name  +2 lines  █"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_detailed_comparison_adds_both_sides() {
+        let text = delta_text(
+            &delta(
+                vec![found(".", "Rust", 1_000)],
+                vec![found(".", "Rust", 999), found(".", "Go", 1)],
+                Unit::Lines,
+                true,
+            ),
+            None,
+        );
+        let half = "█".repeat(BAR_WIDTH / 2);
+        assert_eq!(
+            text,
+            format!(
+                "Go     +1 line   {half}{pad}      0 →   1\n\
+                 Rust   -1 line   {half}{pad}  1,000 → 999\n\
+                 \n\
+                 Since  v1 at 1a2b3c4, 2026-11-28\n\
+                 Total  0 lines, 1,000 → 1,000\n\
+                 Files  none changed\n",
+                pad = " ".repeat(BAR_WIDTH / 2)
+            )
+        );
+        // By bytes, both the changes and the sides are bytes.
+        let text = delta_text(&grown(Unit::Bytes, true), None);
+        let first = text.lines().next().unwrap();
+        assert_eq!(
+            first,
+            format!(
+                "Rust    +15,000 bytes  {}        105,000 → 120,000",
+                "█".repeat(18)
+            )
+        );
+        assert!(
+            text.contains("\nTotal   +10,000 bytes, 110,080 → 120,080\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_comparison_drops_the_sides_then_shrinks_the_bars() {
+        let delta = grown(Unit::Lines, true);
+        let wide = delta_text(&delta, None);
+        let first = |text: &str| text.lines().next().unwrap().to_owned();
+        let bar = "█".repeat(18);
+        let sides = format!("Rust    +1,500 lines  {bar}        10,500 → 12,000");
+        assert_eq!(first(&wide), sides);
+        let fits = sides.width();
+        assert_eq!(delta_text(&delta, Some(fits)), wide);
+        let narrower = delta_text(&delta, Some(fits - 1));
+        assert_eq!(first(&narrower), format!("Rust    +1,500 lines  {bar}"));
+        // The bars keep their width until the line itself has to give.
+        let plain = "Rust    +1,500 lines  ".len() + BAR_WIDTH;
+        assert_eq!(delta_text(&delta, Some(plain)), narrower);
+        let lines = |width| {
+            let text = delta_text(&delta, Some(width));
+            text.lines().take(3).map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(plain - 4)[0],
+            format!("Rust    +1,500 lines  {}", "█".repeat(15))
+        );
+        assert!(
+            lines(plain - 4)
+                .iter()
+                .all(|line| line.width() <= plain - 4)
+        );
+        assert_eq!(
+            lines(10)[0],
+            format!("Rust    +1,500 lines  {}", "█".repeat(6))
+        );
+    }
+
+    #[test]
+    fn a_comparison_counts_the_files_that_changed() {
+        let mut delta = grown(Unit::Files, false);
+        delta.files.added = 1_200;
+        delta.files.renamed = 1;
+        delta.change = 1;
+        let text = delta_text(&delta, None);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], "C       0 files");
+        assert_eq!(lines[5], "Total   +1 file");
+        assert_eq!(lines[6], "Files   1,200 added, 1 renamed");
+        delta.files.removed = 2;
+        delta.files.modified = 3;
+        delta.change = -1;
+        let text = delta_text(&delta, None);
+        assert!(
+            text.ends_with(
+                "Total   -1 file\nFiles   1,200 added, 2 removed, 3 modified, 1 renamed\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_comparison_with_nothing_to_compare_says_so() {
+        let mut delta = delta(Vec::new(), Vec::new(), Unit::Lines, false);
+        assert_eq!(
+            delta_text(&delta, None),
+            "No recognized source files.\n\n\
+             Since  v1 at 1a2b3c4, 2026-11-28\n\
+             Total  0 lines\n\
+             Files  none changed\n"
+        );
+        // A commit given by its id is not named twice.
+        delta.reference = reference("1a2b3c");
+        assert!(delta_text(&delta, None).contains("Since  1a2b3c4, 2026-11-28\n"));
+    }
+
+    /// A trend of `points`, each the reference's name, if it is a commit,
+    /// and its lines of Rust.
+    fn trend(points: &[(Option<&str>, u64)]) -> Trend {
+        let selection = Selection::default();
+        let point = |&(name, lines): &(Option<&str>, u64)| {
+            let counts = if lines > 0 {
+                vec![found(".", "Rust", lines)]
+            } else {
+                Vec::new()
+            };
+            TrendPoint::new(name.map(reference), &scan(counts), &selection, false)
+        };
+        Trend {
+            unit: Unit::Lines,
+            points: points.iter().map(point).collect(),
+            warnings: None,
+        }
+    }
+
+    #[test]
+    fn a_trend_lines_up_each_commit_and_scales_to_the_largest() {
+        let trend = trend(&[
+            (Some("v0.1.0"), 0),
+            (Some("v0.2.0"), 6_000),
+            (Some("main"), 12_000),
+            (None, 9_001),
+        ]);
+        let text = |width| {
+            let mut out = Vec::new();
+            write_trend_text(&trend, width, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let half = "█".repeat(BAR_WIDTH / 2);
+        let wide = format!(
+            "v0.1.0  2026-11-28       0 lines\n\
+             v0.2.0  2026-11-28   6,000 lines  +6,000  {half}\n\
+             main    2026-11-28  12,000 lines  +6,000  {half}{half}\n\
+             now                  9,001 lines  -2,999  {}\n",
+            "█".repeat(18)
+        );
+        assert_eq!(text(None), wide);
+        let fits = "main    2026-11-28  12,000 lines  +6,000  ".len() + BAR_WIDTH;
+        assert_eq!(text(Some(fits)), wide);
+        // The bars narrow first, down to their least width.
+        let narrow = text(Some(fits - BAR_WIDTH + MIN_BAR_WIDTH));
+        assert_eq!(
+            narrow.lines().nth(2).unwrap(),
+            format!(
+                "main    2026-11-28  12,000 lines  +6,000  {}",
+                "█".repeat(MIN_BAR_WIDTH)
+            )
+        );
+        // Then the days go, which gives the bars their room back.
+        let narrower = text(Some(fits - BAR_WIDTH + MIN_BAR_WIDTH - 1));
+        assert_eq!(
+            narrower.lines().nth(2).unwrap(),
+            format!("main    12,000 lines  +6,000  {}", "█".repeat(19))
+        );
+        assert_eq!(
+            narrower.lines().nth(3).unwrap(),
+            format!(
+                "now      9,001 lines  -2,999  {}",
+                bar(percent(9_001, 12_000), 19)
+            )
+        );
+    }
+
+    #[test]
+    fn signed_counts_carry_their_sign_and_agree_in_number() {
+        assert_eq!(signed(0), "0");
+        assert_eq!(signed(1_234), "+1,234");
+        assert_eq!(signed(-1_234_567), "-1,234,567");
+        assert_eq!(signed(i64::MIN), "-9,223,372,036,854,775,808");
+        assert_eq!(signed_count(1, 3, "line"), " +1 line ");
+        assert_eq!(signed_count(-1, 0, "file"), "-1 file ");
+        assert_eq!(signed_count(-2, 0, "byte"), "-2 bytes");
+        assert_eq!(signed_count(0, 2, "line"), " 0 lines");
     }
 
     #[test]

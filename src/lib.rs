@@ -4,15 +4,19 @@
 //! its [`Args`]. [`analyze`] is the measurement underneath, for Rust callers
 //! that want the totals of a directory rather than a printed report, and
 //! [`projects`], [`git_summary`] and [`git_activity`] inspect it further.
+//! [`analyze_commit`] measures what the directory held at a commit, and
+//! [`compare()`] tells what changed since.
 
 mod classify;
 mod cli;
+mod compare;
 mod error;
 mod git;
 mod language;
 mod project;
 mod report;
 mod scan;
+mod snapshot;
 mod workspace;
 
 use std::fs;
@@ -20,29 +24,84 @@ use std::io::Write;
 use std::path::Path;
 
 pub use crate::cli::{Args, Format, GroupBy, Unit};
+pub use crate::compare::{Comparison, FileChange, FileCount, Snapshot};
 pub use crate::error::Error;
-pub use crate::git::{Activity, Changes, GitSummary, Problem as GitProblem};
+pub use crate::git::{Activity, Changes, GitSummary, Problem as GitProblem, Reference};
 pub use crate::language::{Kind, Language};
 pub use crate::project::{Ecosystem, Fact, Project};
-use crate::report::{ProjectRow, Report, RepositoryRow, Selection, Workspace};
+use crate::report::Workspace;
+use crate::report::{Delta, ProjectRow, Report, RepositoryRow, Selection, Trend, TrendPoint};
 pub use crate::scan::{Count, Scan, ScanOptions, Skipped, Stats, Warning, WarningKind};
 
 /// Scan the directory `root` as `options` say and return its totals by
 /// group and language, with the problems that left anything out. Fails only
 /// when `root` is not a readable directory or a glob does not parse.
 pub fn analyze(root: &Path, options: &ScanOptions) -> Result<Scan, Error> {
+    check_root(root)?;
+    scan::scan(root, options)
+}
+
+/// Fail unless `root` is a directory that can be listed.
+fn check_root(root: &Path) -> Result<(), Error> {
     if !root.is_dir() {
         return Err(Error::NotADirectory(root.to_path_buf()));
     }
     // The walk reports an unreadable directory as a warning. That suits a
     // subdirectory, but for the root it would leave an empty report.
-    if let Err(source) = fs::read_dir(root) {
-        return Err(Error::Unreadable {
+    match fs::read_dir(root) {
+        Ok(_) => Ok(()),
+        Err(source) => Err(Error::Unreadable {
             path: root.to_path_buf(),
             source,
-        });
+        }),
     }
-    scan::scan(root, options)
+}
+
+/// Scan what the directory `root` held at the commit `reference` names in
+/// the repository around it, as `options` say and as [`analyze`] scans what
+/// it holds now: by the ignore rules and `.gitattributes` of the commit.
+/// Git reads the commit, and nothing is checked out or written. Fails when
+/// `root` is not a readable directory, a glob does not parse, or git cannot
+/// read the commit.
+pub fn analyze_commit(
+    root: &Path,
+    reference: &str,
+    options: &ScanOptions,
+) -> Result<Snapshot, Error> {
+    check_root(root)?;
+    let reference = resolve(root, reference)?;
+    let (scan, _) = snapshot::scan(root, &reference, options, false)?;
+    Ok(Snapshot { reference, scan })
+}
+
+/// Scan the directory `root` as it was at the commit `reference` names and
+/// as it is now, both as `options` say, and tell which counted files
+/// differ. A directory below `root` that is a repository of its own, such
+/// as a submodule, is left out of both, whatever `options` say: the commit
+/// does not hold its files. Fails as [`analyze_commit`] does.
+pub fn compare(root: &Path, reference: &str, options: &ScanOptions) -> Result<Comparison, Error> {
+    check_root(root)?;
+    let reference = resolve(root, reference)?;
+    let options = ScanOptions {
+        skip_repositories: true,
+        ..options.clone()
+    };
+    let (before, before_files) = snapshot::scan(root, &reference, &options, true)?;
+    let (after, after_files) = scan::walk(root, &options, true)?;
+    Ok(Comparison {
+        reference,
+        changes: compare::changes(&before_files, &after_files),
+        before,
+        after,
+    })
+}
+
+/// The commit `name` names in the repository around `root`.
+fn resolve(root: &Path, name: &str) -> Result<Reference, Error> {
+    git::resolve(root, name).map_err(|problem| Error::Compare {
+        reference: name.to_owned(),
+        problem,
+    })
 }
 
 /// The projects that the files `scan` chose under `root` show, found from
@@ -64,10 +123,11 @@ pub fn git_activity(dir: &Path) -> Result<Activity, GitProblem> {
 }
 
 /// Do what `args` ask: scan the directory, or each repository of the
-/// workspace, they name and write the report to `out`, as text trimmed to
-/// lines `width` characters wide when that is known. Problems that leave
-/// the scan incomplete are reported to `warn`, and under `--strict` fail
-/// the run once the report is written.
+/// workspace, they name, or compare the directory with the commits they
+/// name, and write the report to `out`, as text trimmed to lines `width`
+/// characters wide when that is known. Problems that leave the scan
+/// incomplete are reported to `warn`, and under `--strict` fail the run
+/// once the report is written.
 pub fn run(
     args: &Args,
     width: Option<usize>,
@@ -81,13 +141,15 @@ pub fn run(
         include: args.include.clone(),
         exclude: args.exclude.clone(),
         depth: group_depth(args),
+        skip_repositories: false,
     };
     // A workspace may hold no repository to scan, and so to parse them.
     scan::check_globs(&options)?;
-    let warnings = if args.repos {
-        run_workspace(args, &options, &selection, width, out, warn)?
-    } else {
-        run_scan(args, &options, &selection, width, out, warn)?
+    let warnings = match &args.compare[..] {
+        _ if args.repos => run_workspace(args, &options, &selection, width, out, warn)?,
+        [] => run_scan(args, &options, &selection, width, out, warn)?,
+        [reference] => run_compare(args, reference, &options, &selection, width, out, warn)?,
+        references => run_trend(args, references, &options, &selection, width, out, warn)?,
     };
     if args.strict && warnings > 0 {
         return Err(Error::Incomplete(warnings));
@@ -233,6 +295,78 @@ fn run_workspace(
     let written = match args.format {
         Format::Text => report::write_workspace_text(&workspace, width, out),
         Format::Json => report::write_workspace_json(&workspace, out),
+    };
+    written.and_then(|()| out.flush()).map_err(Error::Output)?;
+    Ok(count)
+}
+
+/// Compare the directory `args` name with the commit `reference` names and
+/// write what changed since, returning how many warnings were printed.
+fn run_compare(
+    args: &Args,
+    reference: &str,
+    options: &ScanOptions,
+    selection: &Selection,
+    width: Option<usize>,
+    out: &mut impl Write,
+    warn: &mut impl Write,
+) -> Result<usize, Error> {
+    let comparison = compare(&args.path, reference, options)?;
+    let warnings = comparison.warnings();
+    print_warnings(&warnings, warn);
+    let delta = Delta::new(&comparison, selection, options.depth, args.long);
+    let written = match args.format {
+        Format::Text => report::write_delta_text(&delta, width, out),
+        Format::Json => report::write_delta_json(&delta, out),
+    };
+    written.and_then(|()| out.flush()).map_err(Error::Output)?;
+    Ok(warnings.len())
+}
+
+/// Scan the directory `args` name as it was at each of the commits
+/// `references` name, one after another, and as it is now, and write the
+/// totals of each, returning how many warnings were printed. Like a
+/// comparison, it leaves out the repositories below the directory.
+fn run_trend(
+    args: &Args,
+    references: &[String],
+    options: &ScanOptions,
+    selection: &Selection,
+    width: Option<usize>,
+    out: &mut impl Write,
+    warn: &mut impl Write,
+) -> Result<usize, Error> {
+    check_root(&args.path)?;
+    // The totals of a commit are not broken down by directory.
+    let options = ScanOptions {
+        depth: None,
+        skip_repositories: true,
+        ..options.clone()
+    };
+    // Every name is checked before the first scan, which may take a while.
+    let references = references.iter().map(|name| resolve(&args.path, name));
+    let references = references.collect::<Result<Vec<_>, _>>()?;
+    let (mut points, mut warnings) = (Vec::new(), Vec::new());
+    for reference in references {
+        let (scan, _) = snapshot::scan(&args.path, &reference, &options, false)?;
+        warnings.extend(scan.warnings.iter().cloned());
+        let point = TrendPoint::new(Some(reference), &scan, selection, args.long);
+        points.push(point);
+    }
+    let scan = scan::scan(&args.path, &options)?;
+    warnings.extend(scan.warnings.iter().cloned());
+    points.push(TrendPoint::new(None, &scan, selection, args.long));
+    warnings.sort();
+    print_warnings(&warnings, warn);
+    let count = warnings.len();
+    let trend = Trend {
+        unit: selection.unit,
+        points,
+        warnings: args.long.then_some(warnings),
+    };
+    let written = match args.format {
+        Format::Text => report::write_trend_text(&trend, width, out),
+        Format::Json => report::write_trend_json(&trend, out),
     };
     written.and_then(|()| out.flush()).map_err(Error::Output)?;
     Ok(count)
