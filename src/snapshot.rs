@@ -971,25 +971,18 @@ mod tests {
         commit_all(origin.path(), 0);
         fixture::write(origin.path(), &[("a.rs", "one\nmore\n"), ("c.rs", "new\n")]);
         commit_all(origin.path(), 0);
-        fixture::git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
-        let holder = tempfile::TempDir::new().unwrap();
-        let url = format!("file://{}", origin.path().display());
-        fixture::git(
-            holder.path(),
-            &["clone", "--filter=blob:none", &url, "clone"],
-        );
-        // Nothing can be fetched now, by a git of any age.
-        drop(origin);
-        let clone = holder.path().join("clone");
+        let clone = fixture::partial_clone(origin.path(), "blob:none");
+        let clone = clone.path();
         let options = ScanOptions::default();
 
-        // The clone holds the files checked out, and not what `a.rs` was.
-        let before = git::resolve(&clone, "HEAD~1").unwrap();
-        let (then, files) = scan(&clone, &before, &options, true).unwrap();
+        // The clone holds the files checked out, and not what `a.rs` was,
+        // which it could fetch.
+        let before = git::resolve(clone, "HEAD~1").unwrap();
+        let (then, files) = scan(clone, &before, &options, true).unwrap();
         assert_eq!(listed(&files), [("sub/b.rs", "Rust", 1)]);
         let warnings: Vec<_> = then.warnings.iter().map(|w| w.message.as_str()).collect();
         assert_eq!(warnings, ["HEAD~1:a.rs: not in the repository"]);
-        let (now, files) = scan_at(&clone, &options);
+        let (now, files) = scan_at(clone, &options);
         assert_eq!(files.len(), 3);
         assert!(now.warnings.is_empty(), "{:?}", now.warnings);
     }

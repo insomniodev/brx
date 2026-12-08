@@ -576,12 +576,18 @@ writes the index:
 
 Any git from 2.5 on will do. A git older than 2.15 does not know
 `GIT_OPTIONAL_LOCKS` and ignores it rather than failing, which changes
-nothing, as the commands above never write. The last three run with
-`GIT_NO_LAZY_FETCH=1`, so that in a partial clone they fetch nothing: a
-file whose contents the clone does not hold is a warning, and counts as
-not there, and a commit whose directories it does not hold cannot be
-read. A git older than 2.45 may not know the variable, and fetches what
-is missing.
+nothing, as the commands above never write.
+
+Nor do they fetch. In a partial clone, git would fetch what the clone does
+not hold when a command needs it, so `brx` also sets `GIT_NO_LAZY_FETCH=1`
+and, for a git older than 2.45 that may not know it, `GIT_ALLOW_PROTOCOL=:`,
+which allows no transport. What the clone does not hold stays missing:
+
+- With `--compare`, a file whose contents are missing is a warning, and
+  counts as not there. A commit whose directories are missing cannot be
+  read.
+- With `--git` or `--activity`, history that cannot be told without
+  missing directories is a failed git command, as below.
 
 When `--git` or `--activity` cannot get an answer, `brx` prints a warning
 of kind `git` that says why:
@@ -590,8 +596,8 @@ of kind `git` that says why:
 - `not in a git repository`: the directory is not inside a working tree,
   or is inside a `.git` directory.
 - `git COMMAND failed: MESSAGE`: anything else, with the first line of
-  git's error, such as a repository with dubious ownership or a corrupt
-  one.
+  git's error, such as a repository with dubious ownership, a corrupt
+  one, or a partial clone without what the command needs.
 
 ## Use it from Rust
 

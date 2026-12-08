@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use serde::Serialize;
 
 use super::{
-    Problem, classify, command, commit_times, complete, day, git, not_started, probe, revision, run,
+    Problem, classify, command, commit_times, day, git, not_started, probe, revision, run,
 };
 
 /// A commit, and what was given to name it.
@@ -42,18 +42,6 @@ pub fn prefix(dir: &Path) -> Result<String, Problem> {
     // hold newlines of its own.
     let prefix = stdout.split_once('\n').map_or("", |(_, prefix)| prefix);
     Ok(prefix.strip_suffix('\n').unwrap_or(prefix).to_owned())
-}
-
-/// The variable that keeps a git that knows it from fetching what a
-/// partial clone does not hold.
-const NO_LAZY_FETCH: &str = "GIT_NO_LAZY_FETCH";
-
-/// Run git with `args` on the repository around `dir`, fetching nothing,
-/// and return what it printed, or why it could not.
-fn local(dir: &Path, args: &[&str]) -> Result<String, Problem> {
-    let mut git = command(dir, args);
-    git.env(NO_LAZY_FETCH, "1");
-    complete(git, args)?.stdout()
 }
 
 /// The commit that `name` names in the repository around `dir`, through
@@ -92,7 +80,7 @@ pub fn resolve(dir: &Path, name: &str) -> Result<Reference, Problem> {
 /// files of the tree. Nothing is fetched: a partial clone without the
 /// commit's directories cannot list them.
 pub fn files(dir: &Path, commit: &str) -> Result<Vec<TreeFile>, Problem> {
-    let stdout = local(dir, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
+    let stdout = run(dir, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
     Ok(tree_files(&stdout))
 }
 
@@ -117,7 +105,7 @@ fn tree_files(stdout: &str) -> Vec<TreeFile> {
 /// does not hold, as a partial clone may not.
 fn absent(dir: &Path, commit: &str) -> Result<HashSet<String>, Problem> {
     let list = ["rev-list", "--objects", "--missing=print", "--no-walk"];
-    let stdout = local(dir, &[&list[..], &[commit]].concat())?;
+    let stdout = run(dir, &[&list[..], &[commit]].concat())?;
     let absent = stdout.lines().filter_map(|line| line.strip_prefix('?'));
     Ok(absent.map(str::to_owned).collect())
 }
@@ -224,7 +212,6 @@ impl Batch {
     /// Start a git that reads from the repository around `dir`.
     fn start(dir: &Path) -> Result<Batch, Problem> {
         let spawned = command(dir, &["cat-file", "--batch"])
-            .env(NO_LAZY_FETCH, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

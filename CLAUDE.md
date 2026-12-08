@@ -53,11 +53,11 @@ Each module owns one concern, and data flows one way through them:
   manifests name), with one submodule per ecosystem and `license.rs` for
   license files. It parses and never runs anything; each fact names the
   file it came from.
-- `src/git/` runs the `git` program with the environment isolated and
-  only commands that read (`mod.rs`, which also tells the `Problem`s
-  apart and reads a repository's last commit). It collects recent commits
-  as an `Activity` (`activity.rs`) and the branch, history and changes as
-  a `GitSummary` (`summary.rs`), and reads a commit without fetching
+- `src/git/` runs the `git` program with the environment isolated, kept
+  from fetching, and only commands that read (`mod.rs`, which also tells
+  the `Problem`s apart and reads a repository's last commit). It collects
+  recent commits as an `Activity` (`activity.rs`) and the branch, history
+  and changes as a `GitSummary` (`summary.rs`), and reads a commit
   (`tree.rs`: the `Reference` a name resolves to, the files of its tree,
   and their contents from one `git cat-file`), or the `Problem` that
   stopped it, as the [README](README.md#git) lists.

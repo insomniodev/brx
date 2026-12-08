@@ -106,7 +106,8 @@ impl Run {
 }
 
 /// A git command with `args` on the repository around `dir`, isolated from
-/// any repository the environment names and given no input.
+/// any repository the environment names, given no input and kept from
+/// fetching.
 fn command(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
     // Set by a git hook, say, these would have git read the repository they
@@ -119,6 +120,11 @@ fn command(dir: &Path, args: &[&str]) -> Command {
         // What `--no-optional-locks` sets, which a git older than 2.15
         // ignores rather than rejects: no incidental index refresh.
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // Nothing a partial clone lacks is fetched: a git that knows the
+        // first never tries, and one that does not is allowed no transport
+        // to try with.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", ":")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -135,18 +141,12 @@ fn not_started(command: String, error: &io::Error) -> Problem {
     Problem::Failed { command, message }
 }
 
-/// Run git with `args` on the repository around `dir`, isolated from any
-/// repository the environment names, and return what it did, failing only
-/// when git could not be started.
+/// Run git with `args` on the repository around `dir`, as `command` sets
+/// it up, and return what it did, failing only when git could not be
+/// started.
 fn git(dir: &Path, args: &[&str]) -> Result<Run, Problem> {
-    complete(command(dir, args), args)
-}
-
-/// Run `git`, a command made of `args`, to its end and return what it did,
-/// failing only when it could not be started.
-fn complete(mut git: Command, args: &[&str]) -> Result<Run, Problem> {
     let command_name = command_name(args);
-    let output = match git.output() {
+    let output = match command(dir, args).output() {
         Ok(output) => output,
         Err(error) => return Err(not_started(command_name, &error)),
     };
@@ -367,6 +367,29 @@ pub(crate) mod fixture {
         commit_all_as(dir, time, "brx <brx@example.com>");
     }
 
+    /// A clone of the repository at `origin` that leaves what `filter`
+    /// names to be fetched when it is needed, as `git clone --filter` does.
+    #[cfg(unix)]
+    pub fn partial_clone(origin: &Path, filter: &str) -> TempDir {
+        for setting in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+            git(origin, &["config", setting, "true"]);
+        }
+        let clone = TempDir::new().unwrap();
+        let filter = format!("--filter={filter}");
+        // `--no-local` clones through the transport, which honors the filter.
+        let clone_from = ["clone", "--quiet", "--no-local", &filter];
+        let paths = [origin.to_str().unwrap(), "."];
+        git(clone.path(), &[&clone_from[..], &paths].concat());
+        clone
+    }
+
+    /// How many objects the repository around `dir` holds, as `git
+    /// count-objects -v` tells it.
+    #[cfg(unix)]
+    pub fn objects(dir: &Path) -> String {
+        git(dir, &["count-objects", "-v"])
+    }
+
     /// A fresh directory in no git repository, or `None` when the system's
     /// temporary directory sits inside one.
     pub fn outside_any_repository() -> Option<TempDir> {
@@ -382,6 +405,9 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
 
     #[test]
@@ -392,6 +418,31 @@ mod tests {
         assert_eq!(day(1_709_164_800), "2024-02-29");
         assert_eq!(day(1_798_761_599), "2026-12-31");
         assert_eq!(day(1_798_761_600), "2027-01-01");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_a_partial_clone_lacks_is_fetched() {
+        let Some(origin) = fixture::repository(&[("a.rs", "1\n"), ("sub/b.rs", "1\n")]) else {
+            return;
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        fixture::commit_all(origin.path(), now.as_secs() - 120);
+        fixture::write(origin.path(), &[("a.rs", "2\n")]);
+        fixture::commit_all(origin.path(), now.as_secs() - 60);
+        // It holds the directories of the commit checked out and no other,
+        // so what changed in each commit cannot be told without them.
+        let clone = fixture::partial_clone(origin.path(), "tree:0");
+        let held = fixture::objects(clone.path());
+        let failed = |problem| matches!(problem, Problem::Failed { .. });
+        assert!(summary(clone.path()).is_err_and(failed));
+        assert!(recent(clone.path()).is_err_and(failed));
+        let first = resolve(clone.path(), "HEAD~1").unwrap();
+        assert!(files(clone.path(), &first.commit).is_err_and(failed));
+        assert_eq!(fixture::objects(clone.path()), held);
+        // Left to itself, git fetches them to answer.
+        fixture::git(clone.path(), &["log", "-1", "--format=%ct", "--", "."]);
+        assert_ne!(fixture::objects(clone.path()), held);
     }
 
     #[test]
