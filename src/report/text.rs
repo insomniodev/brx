@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
 
 use super::compare::{ChangeBreakdown, difference};
-use super::{Breakdown, Delta, ProjectRow, Report, Trend, Workspace, percent};
+use super::{Breakdown, Delta, Overview, ProjectRow, Report, Trend, percent};
 use crate::cli::Unit;
 use crate::git::{Activity, GitSummary};
 use crate::scan::Stats;
@@ -324,43 +324,78 @@ fn write_projects(
     write_labeled(&labeled, label_width, LABEL_WIDTH, width, out)
 }
 
+/// One line of an overview: a repository, or all of them.
+struct OverviewLine<'o> {
+    /// The repository's path, or the label of the line that adds them up.
+    label: &'o str,
+    /// The leading language, or nothing when nothing was counted.
+    language: &'o str,
+    /// The total in the overview's unit.
+    total: u64,
+    /// The day of the latest commit, or nothing when git knows none.
+    day: &'o str,
+}
+
 /// Print the workspace overview for a terminal: each repository's path,
-/// leading language, total and day of last commit, in aligned columns,
-/// leaving out the days when a line would not fit in `width` characters.
-pub fn write_workspace_text(
-    workspace: &Workspace,
+/// leading language, total and day of last commit, then a line that adds
+/// them up, in aligned columns, leaving out the days when a line would not
+/// fit in `width` characters.
+pub fn write_overview_text(
+    overview: &Overview,
     width: Option<usize>,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let rows = &workspace.repositories;
+    let rows = &overview.repositories;
     if rows.is_empty() {
         return writeln!(out, "No repositories found.");
     }
-    let widest = |text: &dyn Fn(usize) -> String| {
-        let widths = (0..rows.len()).map(|i| text(i).width());
+    let repositories = rows.iter().map(|row| OverviewLine {
+        label: &row.path,
+        language: row.language.unwrap_or(""),
+        total: row.total,
+        day: row.last_commit.as_deref().unwrap_or(""),
+    });
+    let all = OverviewLine {
+        // What could not be read is missing from the sum.
+        label: if overview.partial { "Partial" } else { "Total" },
+        language: overview.languages.first().map_or("", |row| row.name),
+        total: rows.iter().map(|row| row.total).sum(),
+        day: rows
+            .iter()
+            .filter_map(|row| row.last_commit.as_deref())
+            .max()
+            .unwrap_or(""),
+    };
+    let tallies: Vec<_> = repositories.chain([all]).collect();
+    let widest = |text: &dyn Fn(&OverviewLine) -> String| {
+        let widths = tallies.iter().map(|tally| text(tally).width());
         widths.max().unwrap_or(0)
     };
-    let path_width = widest(&|i| rows[i].path.clone());
-    let language_width = widest(&|i| rows[i].language.unwrap_or("").to_owned());
-    let total_width = widest(&|i| grouped(rows[i].total));
-    let unit = unit_word(workspace.unit);
-    let lines: Vec<_> = rows
+    let label_width = widest(&|tally| tally.label.to_owned());
+    let language_width = widest(&|tally| tally.language.to_owned());
+    let total_width = widest(&|tally| grouped(tally.total));
+    let unit = unit_word(overview.unit);
+    let lines: Vec<_> = tallies
         .iter()
-        .map(|row| {
+        .map(|tally| {
             let line = format!(
                 "{}  {}  {}",
-                pad(&row.path, path_width),
-                pad(row.language.unwrap_or(""), language_width),
-                count(row.total, total_width, unit),
+                pad(tally.label, label_width),
+                pad(tally.language, language_width),
+                count(tally.total, total_width, unit),
             );
-            (line, row.last_commit.as_deref().unwrap_or(""))
+            (line, tally.day)
         })
         .collect();
     let dates_fit = width.is_none_or(|width| {
         let widths = lines.iter().map(|(line, day)| line.width() + 2 + day.len());
         widths.max().unwrap_or(0) <= width
     });
-    for (line, day) in lines {
+    for (i, (line, day)) in lines.into_iter().enumerate() {
+        // A blank line sets the sum apart from the repositories.
+        if i == rows.len() {
+            writeln!(out)?;
+        }
         let line = if dates_fit {
             format!("{line}  {day}")
         } else {
@@ -656,11 +691,12 @@ fn bar(percent: f64, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Sort;
     use crate::compare::Comparison;
     use crate::git::{Changes, Reference};
     use crate::language;
     use crate::project::{Ecosystem, Fact, Project};
-    use crate::report::{RepositoryRow, Selection, TrendPoint};
+    use crate::report::{Selection, TrendPoint};
     use crate::scan::{Count, Scan};
 
     /// A count for `name` in `group` with one file of `lines` lines.
@@ -1066,40 +1102,65 @@ mod tests {
         assert!(text(&report).ends_with("\n\nProjects      none\n"));
     }
 
-    #[test]
-    fn workspace_text_aligns_columns_and_drops_days_that_do_not_fit() {
+    /// The text of the overview of `repositories`, each its path, counts
+    /// and the day of its last commit, partial or not, in lines `width`
+    /// wide.
+    fn overview_text(
+        repositories: Vec<(&str, Vec<Count>, Option<&str>)>,
+        partial: bool,
+        width: Option<usize>,
+    ) -> String {
+        let scans: Vec<_> = repositories
+            .into_iter()
+            .map(|(path, counts, day)| (path.to_owned(), scan(counts), day.map(str::to_owned)))
+            .collect();
+        let listed = scans
+            .iter()
+            .map(|(path, scan, day)| (path.clone(), scan, day.clone()));
         let selection = Selection::default();
-        let row = |path: &str, counts, day: Option<&str>| {
-            let day = day.map(str::to_owned);
-            RepositoryRow::new(path.into(), &scan(counts), day, &selection, false)
+        let overview = Overview::new(listed, &selection, Sort::Path, partial, Vec::new(), false);
+        let mut out = Vec::new();
+        write_overview_text(&overview, width, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn an_overview_aligns_columns_and_drops_days_that_do_not_fit() {
+        let repositories = || {
+            vec![
+                ("alpha", vec![found(".", "Rust", 1_200)], Some("2026-12-01")),
+                ("b", vec![found(".", "Python", 1)], Some("2026-01-31")),
+                ("empty", vec![], None),
+            ]
         };
-        let workspace = Workspace {
-            unit: Unit::Lines,
-            repositories: vec![
-                row("alpha", vec![found(".", "Rust", 1_200)], Some("2026-12-01")),
-                row("b", vec![found(".", "Python", 1)], Some("2026-01-31")),
-                row("empty", vec![], None),
-            ],
-            warnings: None,
-        };
-        let text = |width| {
-            let mut out = Vec::new();
-            write_workspace_text(&workspace, width, &mut out).unwrap();
-            String::from_utf8(out).unwrap()
-        };
+        let text = |width| overview_text(repositories(), false, width);
         assert_eq!(
             text(None),
             "alpha  Rust    1,200 lines  2026-12-01\n\
              b      Python      1 line   2026-01-31\n\
-             empty              0 lines\n"
+             empty              0 lines\n\
+             \n\
+             Total  Rust    1,201 lines  2026-12-01\n"
         );
         assert_eq!(text(Some(38)), text(None));
         assert_eq!(
             text(Some(37)),
             "alpha  Rust    1,200 lines\n\
              b      Python      1 line\n\
-             empty              0 lines\n"
+             empty              0 lines\n\
+             \n\
+             Total  Rust    1,201 lines\n"
         );
+    }
+
+    #[test]
+    fn a_partial_overview_says_so_in_its_last_line() {
+        let text = overview_text(vec![("a", vec![found(".", "C", 2)], None)], true, None);
+        assert_eq!(text, "a        C  2 lines\n\nPartial  C  2 lines\n");
+        for partial in [false, true] {
+            let none = overview_text(Vec::new(), partial, None);
+            assert_eq!(none, "No repositories found.\n");
+        }
     }
 
     /// The comparison of `before` with `after`, since the commit `v1`.

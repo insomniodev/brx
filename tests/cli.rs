@@ -144,10 +144,18 @@ fn json(dir: &Path, args: &[&str]) -> Value {
 /// such as root.
 #[cfg(unix)]
 fn while_unreadable(path: &Path, is_readable: fn(&Path) -> bool, check: impl FnOnce()) {
+    with_mode(path, 0o000, is_readable, check);
+}
+
+/// Give `path` the permission bits `mode`, run `check`, then restore it so
+/// the fixture can be deleted. `check` does not run when `is_readable` says
+/// that permissions do not stop this user, as for root.
+#[cfg(unix)]
+fn with_mode(path: &Path, mode: u32, is_readable: fn(&Path) -> bool, check: impl FnOnce()) {
     use std::os::unix::fs::PermissionsExt;
 
     let original = fs::metadata(path).unwrap().permissions();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     let result = if is_readable(path) {
         eprintln!("skipped: this user can read files regardless of their mode");
         Ok(())
@@ -965,7 +973,7 @@ fn narrow_terminals_never_overflow_while_the_bars_can_shrink() {
 }
 
 #[test]
-fn repos_lists_each_child_working_tree_in_path_order() {
+fn repos_lists_each_working_tree_at_any_depth_in_path_order() {
     let dir = fixture(&[
         ("ws/b/.git/HEAD", "ref: refs/heads/main\n"),
         ("ws/b/main.rs", "fn main() {}\n"),
@@ -974,21 +982,220 @@ fn repos_lists_each_child_working_tree_in_path_order() {
         ("ws/linked/.git", "gitdir: ../b/.git\n"),
         ("ws/linked/app.js", "x;\n"),
         ("ws/plain/notes.rs", "fn n() {}\n"),
+        ("ws/plain/deep/c/.git/HEAD", "ref: refs/heads/main\n"),
         ("ws/a/nested/.git/HEAD", "ref: refs/heads/main\n"),
         ("ws/file.rs", "fn f() {}\n"),
     ]);
     let report = json(dir.path(), &["--repos", "ws"]);
     assert_eq!(report["report"], "repositories");
-    assert_eq!(paths(&report, "repositories"), ["a", "b", "linked"]);
+    let expected = ["a", "a/nested", "b", "linked", "plain/deep/c"];
+    assert_eq!(paths(&report, "repositories"), expected);
     // The workspace is PATH, wherever it is named, and `.` without one.
     assert_eq!(json(dir.path(), &["ws", "--repos"]), report);
     assert_eq!(json(&dir.path().join("ws"), &["--repos"]), report);
     let stdout = text(dir.path(), &["--repos", "ws"]);
     let names: Vec<_> = stdout
         .lines()
-        .map(|line| &line[..line.find(' ').unwrap()])
+        .map(|line| line.split(' ').next().unwrap())
         .collect();
-    assert_eq!(names, ["a", "b", "linked"], "{stdout}");
+    assert_eq!(names, [&expected[..], &["", "Total"]].concat(), "{stdout}");
+}
+
+/// A Rust file of `lines` lines.
+fn lines_of_rust(lines: usize) -> String {
+    "fn f() {}\n".repeat(lines)
+}
+
+/// A workspace whose every Rust file has a power of two lines, so that a
+/// total tells which files it counts: some in repositories, some in
+/// repositories inside others, some in none, and some that only `--hidden`
+/// or `--no-ignore` choose.
+fn mixed_workspace() -> TempDir {
+    let files = [
+        ("ws/top.rs", lines_of_rust(1)),
+        ("ws/app/.git/HEAD", String::new()),
+        ("ws/app/main.rs", lines_of_rust(2)),
+        ("ws/app/.gitignore", String::from("ignored/\n")),
+        // A submodule, and a clone inside it.
+        (
+            "ws/app/sub/.git",
+            String::from("gitdir: ../.git/modules/sub\n"),
+        ),
+        ("ws/app/sub/lib.rs", lines_of_rust(4)),
+        ("ws/app/sub/inner/.git/HEAD", String::new()),
+        ("ws/app/sub/inner/x.rs", lines_of_rust(8)),
+        // A dependency, as a submodule and as plain files.
+        ("ws/app/third_party/dep/.git", String::from("gitdir: x\n")),
+        ("ws/app/third_party/dep/d.rs", lines_of_rust(16)),
+        ("ws/app/third_party/loose.rs", lines_of_rust(32)),
+        // Linked worktrees, one hidden inside its repository.
+        (
+            "ws/app/.worktrees/wip/.git",
+            String::from("gitdir: ../../.git/worktrees/wip\n"),
+        ),
+        ("ws/app/.worktrees/wip/w.rs", lines_of_rust(64)),
+        (
+            "ws/app-feature/.git",
+            String::from("gitdir: ../app/.git/worktrees/app-feature\n"),
+        ),
+        ("ws/app-feature/main.rs", lines_of_rust(128)),
+        ("ws/group/deep/lib/.git/HEAD", String::new()),
+        ("ws/group/deep/lib/l.rs", lines_of_rust(256)),
+        ("ws/group/notes.rs", lines_of_rust(512)),
+        ("ws/node_modules/pkg/.git/HEAD", String::new()),
+        ("ws/node_modules/pkg/p.rs", lines_of_rust(1024)),
+        ("ws/app/ignored/r/.git/HEAD", String::new()),
+        ("ws/app/ignored/r/r.rs", lines_of_rust(2048)),
+    ];
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_str()))
+        .collect();
+    fixture(&files)
+}
+
+/// Each repository of an overview, as its path and total.
+fn totals(report: &Value) -> Vec<(&str, u64)> {
+    let rows = report["repositories"].as_array().unwrap().iter();
+    rows.map(|row| {
+        (
+            row["path"].as_str().unwrap(),
+            row["total"].as_u64().unwrap(),
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn repos_counts_each_file_once_in_a_mixed_workspace() {
+    let dir = mixed_workspace();
+    let chosen = [
+        ("app", 2),
+        ("app/sub", 4),
+        ("app/sub/inner", 8),
+        ("app-feature", 128),
+        ("group/deep/lib", 256),
+    ];
+    let hidden = [&chosen[..1], &[("app/.worktrees/wip", 64)], &chosen[1..]].concat();
+    let ignored = [&chosen[..1], &[("app/ignored/r", 2048)], &chosen[1..]].concat();
+    for (option, expected) in [
+        (&[][..], chosen.to_vec()),
+        (&["--hidden"], hidden),
+        (&["--no-ignore"], ignored),
+    ] {
+        let args = [&["--repos", "ws", "-l"][..], option].concat();
+        let report = json(dir.path(), &args);
+        assert_eq!(totals(&report), expected, "{option:?}");
+        // Each file has a bit of its own: a total is the set it counts.
+        let sum: u64 = expected.iter().map(|(_, lines)| lines).sum();
+        assert_eq!(report["total"]["lines"], sum, "{option:?}");
+        assert_eq!(report["total"]["files"], expected.len(), "{option:?}");
+        assert_eq!(report["languages"][0]["lines"], sum, "{option:?}");
+        assert_eq!(report["partial"], false, "{option:?}");
+        // The third_party file, and not the dependency's own files.
+        assert_eq!(report["skipped_files"]["vendored"], 1, "{option:?}");
+    }
+    // A plain scan counts the repositories inside one as part of it.
+    let app = json(dir.path(), &["-l", "ws/app"]);
+    assert_eq!(app["total"]["lines"], 2 + 4 + 8);
+    assert_eq!(
+        text(dir.path(), &["--repos", "ws"]),
+        "app             Rust    2 lines\n\
+         app/sub         Rust    4 lines\n\
+         app/sub/inner   Rust    8 lines\n\
+         app-feature     Rust  128 lines\n\
+         group/deep/lib  Rust  256 lines\n\
+         \n\
+         Total           Rust  398 lines\n"
+    );
+}
+
+#[test]
+fn repos_of_a_repository_lists_it_first_as_dot() {
+    let dir = mixed_workspace();
+    let report = json(dir.path(), &["--repos", "ws/app"]);
+    assert_eq!(totals(&report), [(".", 2), ("sub", 4), ("sub/inner", 8)]);
+    let stdout = text(dir.path(), &["--repos", "ws/app"]);
+    assert!(
+        stdout.starts_with(".          Rust   2 lines\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn repos_warns_once_about_a_rule_that_scans_share() {
+    let dir = fixture(&[
+        ("ws/.gitignore", "[z-a]\n"),
+        ("ws/a/.git/HEAD", ""),
+        ("ws/a/.gitignore", "[y-b]\n"),
+        ("ws/a/a.rs", "fn a() {}\n"),
+        ("ws/a/inner/.git/HEAD", ""),
+        ("ws/a/inner/i.rs", "fn i() {}\n"),
+        ("ws/b/.git/HEAD", ""),
+        ("ws/b/b.rs", "fn b() {}\n"),
+    ]);
+    // However PATH is written, the repositories inside a directory read
+    // its ignore files too, by another path.
+    for (cwd, path) in [(".", "ws"), (".", "ws/"), ("ws", "."), ("ws/a", "..")] {
+        let output = brx_cmd(&dir.path().join(cwd))
+            .args(["--repos", path])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{path}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 2, "{cwd} {path}: {stderr}");
+        assert!(
+            stderr.contains("[z-a]") && stderr.contains("[y-b]"),
+            "{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repos_keeps_the_rest_when_a_repository_cannot_be_read() {
+    let dir = mixed_workspace();
+    let whole = json(dir.path(), &["--repos", "ws"]);
+    let can_list = |path: &Path| fs::read_dir(path).is_ok();
+    // A repository the search, the scan around it or its own scan cannot
+    // read: as it cannot be entered, or only not listed.
+    for (path, mode) in [
+        ("ws/group/deep/lib", 0o000),
+        ("ws/app/sub", 0o000),
+        ("ws/group/deep/lib", 0o100),
+        ("ws/app/sub", 0o100),
+    ] {
+        let missing = |row: &(&str, u64)| row.0.starts_with(path.trim_start_matches("ws/"));
+        with_mode(&dir.path().join(path), mode, can_list, || {
+            let output = brx_cmd(dir.path())
+                .args(["--repos", "ws", "-f", "json", "-l"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{path} {mode:o}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let warning = format!("brx: warning: ws/{}: ", path.trim_start_matches("ws/"));
+            assert!(stderr.starts_with(&warning), "{path} {mode:o}: {stderr}");
+            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["partial"], true, "{path} {mode:o}");
+            assert_eq!(report["warnings"][0]["kind"], "unreadable");
+            // Every other repository is as it was, and they add up.
+            let rest: Vec<_> = totals(&whole).into_iter().filter(|r| !missing(r)).collect();
+            assert_eq!(totals(&report), rest, "{path} {mode:o}");
+            let sum: u64 = rest.iter().map(|(_, lines)| lines).sum();
+            assert_eq!(report["total"]["lines"], sum, "{path} {mode:o}");
+
+            let text = brx_cmd(dir.path())
+                .args(["--repos", "ws", "--strict"])
+                .output()
+                .unwrap();
+            assert_eq!(text.status.code(), Some(3), "{path} {mode:o}");
+            let stdout = String::from_utf8(text.stdout).unwrap();
+            let last = stdout.lines().last().unwrap();
+            assert!(last.starts_with("Partial  "), "{path} {mode:o}: {stdout}");
+            assert!(last.ends_with(&format!("Rust  {sum} lines")), "{stdout}");
+        });
+    }
 }
 
 #[test]
@@ -1059,10 +1266,15 @@ fn repos_shows_an_empty_repository_without_a_last_commit() {
             "report": "repositories",
             "unit": "lines",
             "repositories": [
-                { "path": "empty", "language": "Rust", "total": 2, "last_commit": null },
-                { "path": "full", "language": "Rust", "total": 1, "last_commit": day },
-                { "path": "linked", "language": "Rust", "total": 1, "last_commit": day }
-            ]
+                { "path": "empty", "percent": 50.0, "language": "Rust", "total": 2,
+                  "last_commit": null },
+                { "path": "full", "percent": 25.0, "language": "Rust", "total": 1,
+                  "last_commit": day },
+                { "path": "linked", "percent": 25.0, "language": "Rust", "total": 1,
+                  "last_commit": day }
+            ],
+            "languages": [{ "name": "Rust", "percent": 100.0 }],
+            "partial": false
         })
     );
     assert_eq!(
@@ -1070,7 +1282,9 @@ fn repos_shows_an_empty_repository_without_a_last_commit() {
         format!(
             "empty   Rust  2 lines\n\
              full    Rust  1 line   {day}\n\
-             linked  Rust  1 line   {day}\n"
+             linked  Rust  1 line   {day}\n\
+             \n\
+             Total   Rust  4 lines  {day}\n"
         )
     );
 }
@@ -1125,6 +1339,7 @@ fn repos_warns_about_an_unreadable_repository_and_lists_the_rest() {
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(paths(&report, "repositories"), ["ok", "zz"]);
+        assert_eq!(report["partial"], true, "{report}");
         assert_eq!(report["warnings"][0]["path"], "./locked", "{report}");
         assert_eq!(report["warnings"][0]["kind"], "unreadable", "{report}");
 
@@ -1134,6 +1349,7 @@ fn repos_warns_about_an_unreadable_repository_and_lists_the_rest() {
             .code(3)
             .stdout(contains("ok"))
             .stdout(contains("zz"))
+            .stdout(contains("\nPartial  "))
             .stderr(contains("brx: incomplete scan: 1 warning\n"));
     });
 }
@@ -1162,6 +1378,79 @@ fn repos_conflicts_with_grouping_and_sections() {
         .code(2)
         .stdout("")
         .stderr(contains("unexpected argument 'repo'"));
+}
+
+#[test]
+fn repos_sorts_and_lists_those_with_a_commit_since_a_day() {
+    let dir = fixture(&[
+        ("old/a.rs", "fn a() {}\n"),
+        ("recent/b.rs", "fn b() {}\nfn c() {}\nfn d() {}\n"),
+        ("big/c.rs", &lines_of_rust(5)),
+        ("new/d.rs", "fn e() {}\nfn f() {}\n"),
+    ]);
+    for (name, days_ago) in [("old", 40), ("recent", 2), ("big", 10), ("new", 0)] {
+        if !init(&dir.path().join(name)) {
+            return;
+        }
+        if name != "new" {
+            commit_all(&dir.path().join(name), days_ago);
+        }
+    }
+    let order = |args: &[&str]| {
+        let report = json(dir.path(), &[&["--repos", "."][..], args].concat());
+        let paths = paths(&report, "repositories")
+            .into_iter()
+            .map(str::to_owned);
+        paths.collect::<Vec<_>>()
+    };
+    assert_eq!(order(&[]), ["big", "new", "old", "recent"]);
+    assert_eq!(order(&["--sort", "path"]), order(&[]));
+    assert_eq!(order(&["--sort", "total"]), ["big", "recent", "new", "old"]);
+    // A repository without commits goes last.
+    let latest = ["recent", "big", "old", "new"];
+    assert_eq!(order(&["--sort", "last-commit"]), latest);
+
+    let day = git_says(&dir.path().join("big"), &["log", "-1", "--format=%cs"]);
+    assert_eq!(order(&["--since", &day]), ["big", "recent"]);
+    let since = json(
+        dir.path(),
+        &["--repos", ".", "--since", &day, "--sort", "total"],
+    );
+    assert_eq!(totals(&since), [("big", 5), ("recent", 3)]);
+    assert_eq!(since["repositories"][0]["percent"], 62.5);
+    assert_eq!(
+        since["languages"],
+        serde_json::json!([{ "name": "Rust", "percent": 100.0 }])
+    );
+    assert_eq!(
+        text(dir.path(), &["--repos", ".", "--since", "2999-01-01"]),
+        "No repositories found.\n"
+    );
+}
+
+#[test]
+fn sort_and_since_go_with_repos_and_since_takes_a_day() {
+    let dir = fixture(&[("repo/.git/HEAD", ""), ("repo/main.rs", "fn main() {}\n")]);
+    for args in [&["--sort", "total"][..], &["--since", "2026-01-01"]] {
+        brx_cmd(dir.path())
+            .args(args)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(contains("--repos"));
+    }
+    for args in [
+        &["--repos", "--since", "2026-02-30"][..],
+        &["--repos", "--since", "yesterday"],
+        &["--repos", "--sort", "size"],
+    ] {
+        brx_cmd(dir.path())
+            .args(args)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(contains("invalid value"));
+    }
 }
 
 #[test]

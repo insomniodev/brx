@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 pub use self::compare::{Delta, Trend, TrendPoint};
-pub use self::json::{write_delta_json, write_json, write_trend_json, write_workspace_json};
-pub use self::text::{write_delta_text, write_text, write_trend_text, write_workspace_text};
-use crate::cli::Unit;
+pub use self::json::{write_delta_json, write_json, write_overview_json, write_trend_json};
+pub use self::text::{write_delta_text, write_overview_text, write_text, write_trend_text};
+use crate::cli::{Sort, Unit};
 use crate::git::{Activity, GitSummary};
 use crate::language::{Kind, Language};
 use crate::project::{Ecosystem, Fact, Project};
@@ -352,11 +352,19 @@ impl ProjectRow {
     }
 }
 
+/// The directory names of a repository's `path` in its workspace: none for
+/// `.`, the workspace itself, which so comes before what it holds.
+fn names(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|name| *name != ".")
+}
+
 /// One repository's line in a workspace overview.
 #[derive(Debug, Serialize)]
 pub struct RepositoryRow {
-    /// The repository's directory name in the workspace.
+    /// The repository's directory in the workspace, `/`-separated.
     pub path: String,
+    /// Share of the overview's total, in its unit, from 0 to 100.
+    pub percent: f64,
     /// The language with the largest share, if anything was counted.
     pub language: Option<&'static str>,
     /// The repository's total in the overview's unit.
@@ -369,36 +377,83 @@ pub struct RepositoryRow {
     pub detail: Option<GroupDetail>,
 }
 
-impl RepositoryRow {
-    /// The row for the repository `path`, given its `scan` and the day of
-    /// its `last_commit`.
-    pub fn new(
-        path: String,
-        scan: &Scan,
-        last_commit: Option<String>,
-        selection: &Selection,
-        detailed: bool,
-    ) -> RepositoryRow {
-        let (languages, stats) = rank_languages(selection.covered(&scan.counts), selection, true);
-        RepositoryRow {
-            path,
-            language: languages.first().map(|row| row.name),
-            total: selection.measure(&stats),
-            last_commit,
-            detail: detailed.then_some(GroupDetail { stats, languages }),
-        }
-    }
-}
-
 /// An overview of the repositories in a workspace.
 #[derive(Debug)]
-pub struct Workspace {
-    /// What the totals are totals of.
+pub struct Overview {
+    /// What shares and totals are measured in.
     pub unit: Unit,
-    /// The repositories, sorted by path.
+    /// The repositories, in the order asked for.
     pub repositories: Vec<RepositoryRow>,
-    /// Problems that left something out, sorted, in a detailed overview.
-    pub warnings: Option<Vec<Warning>>,
+    /// The languages of all the repositories together, ranked, with their
+    /// shares of the counts summed across them.
+    pub languages: Vec<Row>,
+    /// Whether something could not be read, a repository or anything in
+    /// one, so that the totals lack it.
+    pub partial: bool,
+    /// What is known about the repositories as a whole, in a detailed
+    /// overview.
+    pub detail: Option<Summary>,
+}
+
+impl Overview {
+    /// The overview of `repositories`, each given as its path in the
+    /// workspace, its scan and the day of its last commit, in `order`, and
+    /// with what `selection` covers in all of them summed up. With
+    /// `detailed`, keep each one's totals and languages, and what is known
+    /// about all of them, `warnings` included, alongside.
+    pub fn new<'s>(
+        repositories: impl IntoIterator<Item = (String, &'s Scan, Option<String>)>,
+        selection: &Selection,
+        order: Sort,
+        partial: bool,
+        warnings: Vec<Warning>,
+        detailed: bool,
+    ) -> Overview {
+        let (mut rows, mut counts) = (Vec::new(), Vec::new());
+        let (mut unrecognized, mut skipped) = (0, Skipped::default());
+        for (path, scan, last_commit) in repositories {
+            let (languages, stats) =
+                rank_languages(selection.covered(&scan.counts), selection, true);
+            rows.push(RepositoryRow {
+                path,
+                // Known once every repository is.
+                percent: 0.0,
+                language: languages.first().map(|row| row.name),
+                total: selection.measure(&stats),
+                last_commit,
+                detail: detailed.then_some(GroupDetail { stats, languages }),
+            });
+            counts.extend(selection.covered(&scan.counts));
+            unrecognized += scan.unrecognized;
+            skipped.merge(scan.skipped);
+        }
+        let (languages, total) = rank_languages(counts.into_iter(), selection, detailed);
+        for row in &mut rows {
+            row.percent = percent(row.total, selection.measure(&total));
+        }
+        let by_path = |a: &RepositoryRow, b: &RepositoryRow| names(&a.path).cmp(names(&b.path));
+        rows.sort_by(|a, b| match order {
+            Sort::Path => by_path(a, b),
+            Sort::Total => b.total.cmp(&a.total).then_with(|| by_path(a, b)),
+            // A repository without commits, `None`, goes last.
+            Sort::LastCommit => b
+                .last_commit
+                .cmp(&a.last_commit)
+                .then_with(|| by_path(a, b)),
+        });
+        Overview {
+            unit: selection.unit,
+            repositories: rows,
+            languages,
+            partial,
+            detail: detailed.then_some(Summary {
+                total,
+                unrecognized_files: unrecognized,
+                skipped,
+                warnings,
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -547,13 +602,83 @@ mod tests {
         assert_eq!(names(&report), ["b", ".", "a", "c"]);
     }
 
+    /// The overview of `repositories`, each its path, scan and the day of
+    /// its last commit, by path and in lines.
+    fn overview(repositories: &[(&str, Scan, Option<&str>)], order: Sort) -> Overview {
+        let listed = repositories
+            .iter()
+            .map(|(path, scan, day)| ((*path).to_owned(), scan, day.map(str::to_owned)));
+        Overview::new(listed, &by(Unit::Lines), order, false, Vec::new(), true)
+    }
+
     #[test]
     fn a_repository_row_leads_with_its_largest_language() {
         let scan = scan(vec![count(".", "Rust", 1, 1), count(".", "Python", 1, 3)]);
-        let row = RepositoryRow::new("a".into(), &scan, None, &by(Unit::Lines), false);
-        assert_eq!((row.language, row.total), (Some("Python"), 4));
-        let empty = RepositoryRow::new("b".into(), &Scan::default(), None, &by(Unit::Lines), false);
-        assert_eq!((empty.language, empty.total), (None, 0));
+        let overview = overview(
+            &[("a", scan, None), ("b", Scan::default(), None)],
+            Sort::Path,
+        );
+        let rows = &overview.repositories;
+        assert_eq!((rows[0].language, rows[0].total), (Some("Python"), 4));
+        assert_eq!((rows[1].language, rows[1].total), (None, 0));
+    }
+
+    #[test]
+    fn an_overview_shares_the_counts_summed_across_its_repositories() {
+        // Each small repository is mostly Python, but the workspace is
+        // mostly Rust, as averaging their shares would not tell.
+        let small = || scan(vec![count(".", "Python", 1, 3), count(".", "Rust", 1, 1)]);
+        let large = scan(vec![
+            count(".", "Rust", 1, 12),
+            count(".", "Markdown", 1, 99),
+        ]);
+        let overview = overview(
+            &[
+                ("a", small(), None),
+                ("b", small(), None),
+                ("c", large, None),
+            ],
+            Sort::Path,
+        );
+        let languages: Vec<_> = overview
+            .languages
+            .iter()
+            .map(|row| (row.name, row.percent))
+            .collect();
+        assert_eq!(languages, [("Rust", 70.0), ("Python", 30.0)]);
+        let shares: Vec<_> = overview.repositories.iter().map(|r| r.percent).collect();
+        assert_eq!(shares, [20.0, 20.0, 60.0]);
+        let summary = overview.detail.unwrap();
+        assert_eq!(summary.total.lines, 20);
+        assert_eq!(summary.unrecognized_files, 6);
+    }
+
+    #[test]
+    fn an_overview_sorts_by_path_total_or_last_commit() {
+        let lines = |n| scan(vec![count(".", "Rust", 1, n)]);
+        let repositories = [
+            ("b", lines(1), Some("2026-01-01")),
+            ("a-z", lines(5), None),
+            ("a/z", lines(5), Some("2026-12-01")),
+            ("c", lines(9), Some("2026-12-01")),
+            (".", lines(0), None),
+        ];
+        let order = |order| {
+            let overview = overview(&repositories, order);
+            let paths = overview.repositories.iter().map(|r| r.path.clone());
+            paths.collect::<Vec<_>>()
+        };
+        // A directory's repositories come before its siblings'.
+        assert_eq!(order(Sort::Path), [".", "a/z", "a-z", "b", "c"]);
+        assert_eq!(order(Sort::Total), ["c", "a/z", "a-z", "b", "."]);
+        assert_eq!(order(Sort::LastCommit), ["a/z", "c", "b", ".", "a-z"]);
+    }
+
+    #[test]
+    fn an_overview_of_nothing_has_no_shares() {
+        let overview = overview(&[], Sort::Path);
+        assert!(overview.repositories.is_empty() && overview.languages.is_empty());
+        assert_eq!(overview.detail.unwrap().total, Stats::default());
     }
 
     #[test]

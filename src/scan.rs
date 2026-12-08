@@ -101,7 +101,7 @@ impl Skipped {
     }
 
     /// Fold in another set of skipped counts.
-    fn merge(&mut self, other: Skipped) {
+    pub(crate) fn merge(&mut self, other: Skipped) {
         self.binary += other.binary;
         self.generated += other.generated;
         self.vendored += other.vendored;
@@ -149,7 +149,7 @@ impl Warning {
 
     /// The warnings for one problem the walker reports, which may bundle
     /// several, as an ignore file with more than one bad rule does.
-    fn from_walk(error: ignore::Error, warnings: &mut Vec<Warning>) {
+    pub(crate) fn from_walk(error: ignore::Error, warnings: &mut Vec<Warning>) {
         if let ignore::Error::Partial(errors) = error {
             for error in errors {
                 Warning::from_walk(error, warnings);
@@ -235,6 +235,11 @@ pub struct Scan {
     /// license files, outside vendored directories: relative to the root,
     /// sorted and each once. The scan of a commit keeps none.
     pub project_files: Vec<PathBuf>,
+    /// The working trees below the root that the scan left out, as
+    /// [`ScanOptions::skip_repositories`] asks, but for those it would call
+    /// vendored as it would a file at their path: relative to the root,
+    /// sorted.
+    pub repositories: Vec<PathBuf>,
 }
 
 /// Walk `root` on several threads as `options` say, skipping `.git`
@@ -250,30 +255,13 @@ pub(crate) fn walk(
     options: &ScanOptions,
     keep_files: bool,
 ) -> Result<(Scan, Vec<Measured>), Error> {
-    let mut builder = WalkBuilder::new(root);
-    let skip_repositories = options.skip_repositories;
-    // Honor `.gitignore` even when `root` is not inside a git repository.
-    builder
-        .require_git(false)
-        .hidden(!options.hidden)
-        .overrides(overrides(root, options)?)
-        .filter_entry(move |entry| {
-            entry.file_name() != ".git" && !(skip_repositories && is_repository(entry))
-        });
-    if options.no_ignore {
-        builder
-            .ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false)
-            .parents(false);
-    }
-
+    let builder = walker(root, options)?;
     let context = Context {
         root,
         depth: options.depth,
         attributes: Attributes::new(root),
         keep_files,
+        skip_repositories: options.skip_repositories,
     };
     let shared = Mutex::new(Tally::default());
     builder.build_parallel().visit(&mut VisitorBuilder {
@@ -289,6 +277,28 @@ pub(crate) fn walk(
         tally.warnings.push(warning);
     }
     Ok(tally.into_parts())
+}
+
+/// A walker over `root` that visits what a scan with `options` chooses:
+/// never a `.git` directory, and the rest as the hidden and ignore rules and
+/// the globs of `options` say. Fails when a glob does not parse.
+pub(crate) fn walker(root: &Path, options: &ScanOptions) -> Result<WalkBuilder, Error> {
+    let mut builder = WalkBuilder::new(root);
+    // Honor `.gitignore` even when `root` is not inside a git repository.
+    builder
+        .require_git(false)
+        .hidden(!options.hidden)
+        .overrides(overrides(root, options)?)
+        .filter_entry(|entry| entry.file_name() != ".git");
+    if options.no_ignore {
+        builder
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .parents(false);
+    }
+    Ok(builder)
 }
 
 /// Whether `entry` is a directory below the root that holds a `.git`: a
@@ -338,6 +348,8 @@ struct Context<'a> {
     attributes: Attributes,
     /// Whether to keep each counted file, with a hash of its contents.
     keep_files: bool,
+    /// Whether to leave out the working trees below the root.
+    skip_repositories: bool,
 }
 
 /// What became of one file.
@@ -372,23 +384,39 @@ pub(crate) struct Tally {
     /// Problems met so far, in any order.
     pub warnings: Vec<Warning>,
     project_files: Vec<PathBuf>,
+    repositories: Vec<PathBuf>,
     files: Vec<Measured>,
 }
 
 impl Tally {
-    /// Count one entry from the walk, or note why it could not be counted.
-    fn record(&mut self, entry: Result<DirEntry, ignore::Error>, context: &Context) {
+    /// Count one entry from the walk, or note why it could not be counted,
+    /// and tell the walk whether to enter it: not when it is a working tree
+    /// that `context` leaves out, which is noted instead.
+    fn record(&mut self, entry: Result<DirEntry, ignore::Error>, context: &Context) -> WalkState {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) => return Warning::from_walk(error, &mut self.warnings),
+            Err(error) => {
+                Warning::from_walk(error, &mut self.warnings);
+                return WalkState::Continue;
+            }
         };
+        if context.skip_repositories && is_repository(&entry) {
+            // Its own scan reports the problems of what is in it, and one
+            // in a dependency's place is a dependency.
+            let path = entry.path();
+            let relative = path.strip_prefix(context.root).unwrap_or(path);
+            if !is_vendored(relative, &context.attributes.lookup(path)) {
+                self.repositories.push(relative.to_path_buf());
+            }
+            return WalkState::Skip;
+        }
         // An entry can arrive intact and still carry a problem: a directory
         // whose ignore file has a rule that could not be parsed.
         if let Some(error) = entry.error() {
             Warning::from_walk(error.clone(), &mut self.warnings);
         }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
-            return;
+            return WalkState::Continue;
         }
         let path = entry.path();
         let relative = path.strip_prefix(context.root).unwrap_or(path);
@@ -406,6 +434,7 @@ impl Tally {
                 .warnings
                 .push(Warning::unreadable(entry.into_path(), &error)),
         }
+        WalkState::Continue
     }
 
     /// Count the file `relative` to the root for what became of it, in its
@@ -462,6 +491,7 @@ impl Tally {
         self.skipped.merge(other.skipped);
         self.warnings.extend(other.warnings);
         self.project_files.extend(other.project_files);
+        self.repositories.extend(other.repositories);
         self.files.extend(other.files);
     }
 
@@ -478,6 +508,7 @@ impl Tally {
         self.warnings.sort();
         self.project_files.sort();
         self.project_files.dedup();
+        self.repositories.sort();
         self.files.sort_by(|a, b| a.path.cmp(&b.path));
         let mut counts: Vec<_> = self
             .totals
@@ -499,13 +530,14 @@ impl Tally {
             skipped: self.skipped,
             warnings: self.warnings,
             project_files: self.project_files,
+            repositories: self.repositories,
         };
         (scan, self.files)
     }
 }
 
 /// The path `relative` to the root with its components joined by `/`.
-fn slash(relative: &Path) -> String {
+pub(crate) fn slash(relative: &Path) -> String {
     let names = relative
         .components()
         .filter_map(|component| match component {
@@ -564,8 +596,7 @@ struct Visitor<'s> {
 
 impl ParallelVisitor for Visitor<'_> {
     fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
-        self.tally.record(entry, self.context);
-        WalkState::Continue
+        self.tally.record(entry, self.context)
     }
 }
 

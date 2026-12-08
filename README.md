@@ -120,6 +120,7 @@ brx [OPTIONS] [PATH]
 | `--unit lines\|bytes\|files` | Measures shares in lines, the default, bytes or files. Rows are ranked by it, ties in name order. |
 | `--group-by directory`, `--depth N` | Break the totals down [by directory](#by-directory); either one is enough. |
 | `--repos` | Summarizes [each repository](#repositories) in `PATH` instead. |
+| `--sort path\|total\|last-commit`, `--since DAY` | Order and choose the [repositories](#repositories) of an overview. |
 | `--compare REF` | Shows [what changed](#comparisons) since the commit `REF` names instead. Repeated, shows the [totals at each commit](#trends). |
 | `--hidden`, `--no-ignore`, `--include GLOB`, `--exclude GLOB` | Change which [files are chosen](#choosing-files). |
 | `--language NAME` | Covers only the languages named, whatever their kind. Repeatable; names ignore case. |
@@ -189,23 +190,57 @@ web   20.0%  ████▊                     1 file   1 line
 
 ### Repositories
 
-`--repos` scans each git working tree directly inside `PATH`: each
-subdirectory with a `.git` directory, or the `.git` file of a linked
-worktree. It prints one line per repository, sorted by name: its leading
-language, its total in the `--unit` unit and the UTC day of its last commit,
-left empty when git knows none.
+`--repos` finds the git working trees in `PATH`, at any depth, `PATH`
+itself included, and prints a line for each: its path in `PATH`, written
+with `/` and `.` for `PATH` itself, its leading language, its total in the
+`--unit` unit and the UTC day of its last commit, left empty when git
+knows none. A last line adds them up: the
+leading language of all their files together, their total and the latest
+of their days.
 
 ```
 $ brx --repos ~/code
-api      Go           12,051 lines  2026-12-06
-site     TypeScript   20,533 lines  2026-12-02
-scratch                    0 lines
+api           Go          12,051 lines  2026-12-06
+scratch                        0 lines
+site          TypeScript  20,533 lines  2026-12-02
+site/libs/ui  Rust           310 lines  2026-11-20
+
+Total         TypeScript  32,894 lines  2026-12-06
 ```
 
-Each line agrees with scanning that repository alone with the same
-options. Repositories are scanned one after another, each scan using every
-core. One that cannot be read is a warning, and the others are still
-listed. `-l` adds, in JSON only, each repository's totals and languages.
+A working tree is a directory with a `.git` directory, or the `.git` file
+of a linked worktree or a submodule. `brx` looks for them where a scan of
+the directory around them [looks](#choosing-files), with the same options:
+a scan of `PATH`, or of the working tree they are in. So `--hidden` finds
+those in hidden directories, `--exclude old` leaves out those in a
+directory named `old`, and a glob with a `/` in it matches from `PATH` or
+from that working tree, as it does when each repository is scanned. One
+that the same scan would call [vendored](#classification), as it would a
+file at its path, such as one in `node_modules` or `third_party`, is a
+dependency: it has no line, and its files count nowhere.
+
+A working tree inside another, such as a submodule, a clone or a linked
+worktree, has a line of its own, and its files count there and not in the
+one around it. So each file counts once, and each line agrees with
+scanning that working tree alone with the same options, less the working
+trees inside it. A linked worktree is a working tree of its own wherever
+it is, and counts even where it holds the same files as its repository's
+main one.
+
+The lines are in path order, a directory's before those of the next one.
+`--sort total` ranks them by total instead, largest first, and `--sort
+last-commit` by the day of the last commit, latest first and those without
+one last; ties stay in path order. `--since DAY`, with `DAY` written
+`YYYY-MM-DD`, lists only the repositories whose last commit is on or after
+that UTC day. The last line covers the repositories listed, and so do the
+shares in [JSON](#json) and the warnings about what is in them.
+
+Repositories are scanned one after another, each scan using every core.
+One that cannot be read is a warning, as is anything in one, and the
+others are still listed. The totals then lack what could not be read, so
+the last line reads `Partial` instead of `Total`. `-l` adds, in JSON only,
+each repository's totals and languages, and those of all of them.
+
 An overview has no breakdown by directory and none of the `--activity`,
 `--git` and `--projects` sections, so `--repos` cannot be combined with
 those options.
@@ -402,10 +437,14 @@ adds the sections asked for: `activity`, as described
 [`--projects`](#projects). A `directories`
 report adds `depth`, and lists `directories`, each with its `path`,
 `percent` and, under `-l`, its totals and its own `languages`. A
-`repositories` report lists `repositories`, each with its `path`,
-`language`, `total` and `last_commit`, `null` when unknown. Under `-l` it
-adds each one's totals and `languages`, and the `warnings`. Each warning
-has the `path` it is about, or `null`, its `kind` (`unreadable`,
+`repositories` report lists `repositories`, each with its `path`, its
+`percent` of all of them, its `language`, `total` and `last_commit`,
+`null` when unknown. Then come the `languages` of all of them together,
+with the same fields as a `languages` report's, and `partial`, whether the
+totals lack what could not be read. Under `-l` each repository adds its
+totals and `languages`, and the document the `total`,
+`unrecognized_files`, `skipped_files` and `warnings` of all of them. Each
+warning has the `path` it is about, or `null`, its `kind` (`unreadable`,
 `ignore_rule`, `attributes`, `git` or `other`) and its `message`, sorted
 by path.
 
@@ -603,8 +642,9 @@ of kind `git` that says why:
 
 `brx::analyze` scans a directory with `brx::ScanOptions` and returns its
 totals by directory group and language, the skipped and unrecognized
-files, and the warnings. `brx::projects` finds the projects among the files
-that scan chose. `brx::git_summary` and `brx::git_activity` ask git about
+files, and the warnings. `brx::analyze_workspace` finds the git working
+trees in a directory, at any depth, and scans each without the ones inside
+it. `brx::projects` finds the projects among the files that scan chose. `brx::git_summary` and `brx::git_activity` ask git about
 a directory, and say which problem stopped them. `brx::analyze_commit`
 scans what the directory held at a commit, and `brx::compare` returns that
 scan, the scan of the directory as it is now, and each counted file that

@@ -40,9 +40,18 @@ pub struct Args {
     #[arg(long, value_name = "N", value_parser = depth)]
     pub depth: Option<usize>,
 
-    /// Summarize each git working tree directly inside PATH instead.
+    /// Summarize each git working tree in PATH, at any depth, instead.
     #[arg(long, conflicts_with_all = ["group_by", "depth", "projects", "git", "activity"])]
     pub repos: bool,
+
+    /// How to order the repositories of --repos.
+    #[arg(long, value_enum, value_name = "ORDER", default_value_t = Sort::Path, requires = "repos")]
+    pub sort: Sort,
+
+    /// List only the repositories of --repos whose last commit is on or
+    /// after DAY, a UTC day written YYYY-MM-DD.
+    #[arg(long, value_name = "DAY", value_parser = day, requires = "repos")]
+    pub since: Option<String>,
 
     /// Show what changed since the commit REF names, such as a tag, a
     /// branch or HEAD~10, instead; repeat it for the totals at each commit.
@@ -104,6 +113,8 @@ impl Default for Args {
             group_by: None,
             depth: None,
             repos: false,
+            sort: Sort::Path,
+            since: None,
             compare: Vec::new(),
             hidden: false,
             no_ignore: false,
@@ -149,12 +160,60 @@ pub enum GroupBy {
     Directory,
 }
 
+/// The orders a repository overview can list its repositories in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum Sort {
+    /// By path.
+    #[default]
+    Path,
+    /// By total, largest first.
+    Total,
+    /// By the day of the last commit, latest first.
+    LastCommit,
+}
+
 /// Parse a `--depth`, which must be at least 1.
 fn depth(value: &str) -> Result<usize, String> {
     match value.parse() {
         Ok(0) => Err(String::from("must be at least 1")),
         Ok(depth) => Ok(depth),
         Err(_) => Err(String::from("must be a whole number")),
+    }
+}
+
+/// Parse a `--since`, which must be a day of the calendar written
+/// `YYYY-MM-DD`.
+fn day(value: &str) -> Result<String, String> {
+    let invalid = || String::from("must be a day written YYYY-MM-DD");
+    let parts: Vec<&str> = value.split('-').collect();
+    let [year, month, day] = parts[..] else {
+        return Err(invalid());
+    };
+    // Only digits, so that `+1` or ` 1` do not pass for a number.
+    let digits = |part: &str, len: usize| {
+        let digits = part.len() == len && part.bytes().all(|b| b.is_ascii_digit());
+        if digits {
+            part.parse::<u32>().ok()
+        } else {
+            None
+        }
+    };
+    let (Some(year), Some(month), Some(day)) = (digits(year, 4), digits(month, 2), digits(day, 2))
+    else {
+        return Err(invalid());
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return Err(invalid()),
+    };
+    if (1..=days).contains(&day) {
+        Ok(value.to_owned())
+    } else {
+        Err(invalid())
     }
 }
 
@@ -191,6 +250,28 @@ mod tests {
     fn the_default_matches_a_bare_command_line() {
         let parsed = Args::parse_from(["brx"]);
         assert_eq!(format!("{parsed:?}"), format!("{:?}", Args::default()));
+    }
+
+    #[test]
+    fn since_is_a_day_of_the_calendar() {
+        for valid in ["2026-12-08", "2024-02-29", "2000-02-29", "1970-01-01"] {
+            assert_eq!(day(valid), Ok(valid.to_owned()));
+        }
+        for invalid in [
+            "2026-12-8",
+            "26-12-08",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-11-31",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-12-08T00:00",
+            "2026/12/08",
+            "+026-12-08",
+            "",
+        ] {
+            assert!(day(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

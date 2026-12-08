@@ -13,6 +13,7 @@ Each module owns one concern, and data flows one way through them:
   calls `run`, maps errors to an exit code.
   Nothing else lives here.
 - `src/lib.rs` has `analyze`, which checks the root and scans it,
+  `analyze_workspace`, which scans each repository in it,
   `projects`, `git_summary` and `git_activity`, which inspect it further,
   `analyze_commit` and `compare`, which scan what it held at a commit,
   and `run`, which wires the modules together for the binary: one scan and
@@ -25,7 +26,7 @@ Each module owns one concern, and data flows one way through them:
   the types their signatures and results name, re-exported from the crate
   root.
 - `src/cli.rs` defines the clap `Args`, with a `Default` for Rust callers,
-  and the `Format`, `Unit` and `GroupBy` it chooses from.
+  and the `Format`, `Unit`, `GroupBy` and `Sort` it chooses from.
 - `src/language.rs` holds the `LANGUAGES` table, the `HEURISTICS` for
   shared extensions, and detection (`may_identify`, `identify`, `named`).
 - `src/classify.rs` decides what is left out whatever its language
@@ -35,10 +36,12 @@ Each module owns one concern, and data flows one way through them:
 - `src/scan.rs` walks the tree in parallel and returns raw `Scan` counts by
   group and language. `measure` decides, from one bounded sample per file,
   whether a file is skipped, unrecognized or counted, whatever the file is
-  read from. It also keeps the paths of the project files it meets outside
-  vendored directories and, for a comparison, each counted file with a
-  hash of its contents. The scan neither filters by kind or `--language`
-  nor ranks: that is reporting.
+  read from. It also keeps the paths of the project files it meets, and of
+  the working trees it is asked to leave out, outside vendored
+  directories, and, for a comparison, each counted file with a hash of its
+  contents.
+  The scan neither filters by kind or `--language` nor ranks: that is
+  reporting.
 - `src/snapshot.rs` scans what the directory held at a commit into the
   same `Scan`, with the same `measure`. Its `Chooser` picks the files the
   walker would, by the commit's own ignore files and those the walker
@@ -61,11 +64,13 @@ Each module owns one concern, and data flows one way through them:
   (`tree.rs`: the `Reference` a name resolves to, the files of its tree,
   and their contents from one `git cat-file`), or the `Problem` that
   stopped it, as the [README](README.md#git) lists.
-- `src/workspace.rs` finds the working trees directly inside a directory,
-  for `--repos`.
+- `src/workspace.rs` finds the working trees in a directory, at any depth,
+  with the walker a scan uses, and scans each without the working trees
+  inside it, which that scan finds for it to scan in turn: the `Workspace`
+  behind `--repos`.
 - `src/report/` turns scans into ranked reports (`mod.rs`: the `Selection`
   of what is covered and measured, `Report` by language or directory with
-  its sections, `Workspace` of repositories; `compare.rs`: the `Delta` of
+  its sections, `Overview` of repositories; `compare.rs`: the `Delta` of
   a comparison and the `Trend` across commits) and renders them
   (`text.rs`, `json.rs`). All wording of the output lives in the
   renderers.
@@ -75,8 +80,9 @@ Each module owns one concern, and data flows one way through them:
   A problem that only leaves something out of the totals (an unreadable file
   or subdirectory, an ignore or attributes rule that does not parse) is not
   an error: it goes in `Scan::warnings` and prints as a warning, best-effort.
-  So does a git `Problem` with `--git` or `--activity`, and a file of a
-  commit that cannot be read.
+  So does a git `Problem` with `--git` or `--activity`, a file of a
+  commit that cannot be read, and a repository of an overview that cannot
+  be scanned.
 
 ## Conventions
 
@@ -87,7 +93,7 @@ Each module owns one concern, and data flows one way through them:
   several languages share belongs to its fallback language, and the others
   claim it through `HEURISTICS`. Unit tests reject unsorted names and any
   extension, file name or interpreter claimed twice.
-- Renderers take a `&Report`, `&Workspace`, `&Delta` or `&Trend` and
+- Renderers take a `&Report`, `&Overview`, `&Delta` or `&Trend` and
   `&mut impl Write` and return `io::Result`. They print what the report
   holds and take no options of their own, except the line width the text
   renderers fit their text to, as the [README](README.md#usage) describes.
@@ -112,8 +118,9 @@ Each module owns one concern, and data flows one way through them:
   There is no `From<io::Error>`, so `?` cannot mislabel one.
 - Unit tests sit in each module's `tests` submodule; end-to-end behavior is
   tested through the binary in `tests/cli.rs` with the `fixture` helper.
-  Tests that need an unreadable path go through `while_unreadable`, which
-  skips them for a user that permissions do not stop, such as root.
+  Tests that need an unreadable path go through `while_unreadable`, or
+  `with_mode` for other permission bits, which skip them for a user that
+  permissions do not stop, such as root.
   Tests that need git history build it with `repository` and `commit_all`,
   and skip when `repository` finds no git; unit tests in `src/git/` use
   its `fixture` module the same way. Tests of a git that fails, or of

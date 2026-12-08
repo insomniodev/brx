@@ -5,8 +5,8 @@ use std::io::{self, Write};
 use serde::Serialize;
 
 use super::compare::{ChangeBreakdown, ChangeRow, DeltaDetail, FileSummary, GroupChangeRow};
-use super::{Breakdown, Delta, GroupRow, ProjectRow, Report, RepositoryRow, Row, Summary};
-use super::{Trend, TrendPoint, Workspace};
+use super::{Breakdown, Delta, GroupRow, Overview, ProjectRow, Report, RepositoryRow, Row};
+use super::{Summary, Trend, TrendPoint};
 use crate::cli::Unit;
 use crate::git::{Activity, GitSummary, Reference};
 use crate::scan::Warning;
@@ -57,15 +57,19 @@ struct Document<'r> {
 
 /// A workspace overview.
 #[derive(Serialize)]
-struct WorkspaceDocument<'w> {
+struct OverviewDocument<'o> {
     /// What it is and what it measures.
     #[serde(flatten)]
     header: Header,
     /// The repositories.
-    repositories: &'w [RepositoryRow],
-    /// Problems that left something out, in a detailed overview.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    warnings: Option<&'w [Warning]>,
+    repositories: &'o [RepositoryRow],
+    /// The languages of all the repositories together.
+    languages: &'o [Row],
+    /// Whether something could not be read, so that the totals lack it.
+    partial: bool,
+    /// What a detailed overview adds, written last.
+    #[serde(flatten)]
+    detail: Option<&'o Summary>,
 }
 
 /// What changed since a commit, by language or directory.
@@ -129,11 +133,13 @@ pub fn write_json(report: &Report, out: &mut impl Write) -> io::Result<()> {
 }
 
 /// Print the workspace overview as pretty JSON.
-pub fn write_workspace_json(workspace: &Workspace, out: &mut impl Write) -> io::Result<()> {
-    let document = WorkspaceDocument {
-        header: header("repositories", workspace.unit),
-        repositories: &workspace.repositories,
-        warnings: workspace.warnings.as_deref(),
+pub fn write_overview_json(overview: &Overview, out: &mut impl Write) -> io::Result<()> {
+    let document = OverviewDocument {
+        header: header("repositories", overview.unit),
+        repositories: &overview.repositories,
+        languages: &overview.languages,
+        partial: overview.partial,
+        detail: overview.detail.as_ref(),
     };
     write(&document, out)
 }
@@ -187,6 +193,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::cli::Sort;
     use crate::compare::{Comparison, FileChange, FileCount};
     use crate::git::Changes;
     use crate::language;
@@ -586,36 +593,66 @@ mod tests {
     }
 
     #[test]
-    fn workspace_json_writes_each_repository() {
+    fn an_overview_writes_each_repository_and_all_of_them() {
         let selection = by(Unit::Lines);
-        let workspace = Workspace {
-            unit: Unit::Lines,
-            repositories: vec![
-                RepositoryRow::new(
-                    "a".into(),
-                    &scan(),
-                    Some("2026-12-01".into()),
-                    &selection,
-                    false,
-                ),
-                RepositoryRow::new("b".into(), &Scan::default(), None, &selection, false),
-            ],
-            warnings: None,
+        let listed = |detailed| {
+            let empty = Scan::default();
+            let repositories = [
+                (String::from("a"), &scan(), Some(String::from("2026-12-01"))),
+                (String::from("b/c"), &empty, None),
+            ];
+            let overview = Overview::new(
+                repositories,
+                &selection,
+                Sort::Path,
+                true,
+                Vec::new(),
+                detailed,
+            );
+            let mut out = Vec::new();
+            write_overview_json(&overview, &mut out).unwrap();
+            serde_json::from_slice::<Value>(&out).unwrap()
         };
-        let mut out = Vec::new();
-        write_workspace_json(&workspace, &mut out).unwrap();
-        let document: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
-            document,
+            listed(false),
             json!({
                 "schema_version": 1,
                 "report": "repositories",
                 "unit": "lines",
                 "repositories": [
-                    { "path": "a", "language": "Rust", "total": 4, "last_commit": "2026-12-01" },
-                    { "path": "b", "language": null, "total": 0, "last_commit": null }
-                ]
+                    { "path": "a", "percent": 100.0, "language": "Rust", "total": 4,
+                      "last_commit": "2026-12-01" },
+                    { "path": "b/c", "percent": 0.0, "language": null, "total": 0,
+                      "last_commit": null }
+                ],
+                "languages": [
+                    { "name": "Rust", "percent": 75.0 },
+                    { "name": "HTML", "percent": 25.0 }
+                ],
+                "partial": true
             })
         );
+        let detailed = listed(true);
+        assert_eq!(
+            detailed["repositories"][1],
+            json!({ "path": "b/c", "percent": 0.0, "language": null, "total": 0,
+                    "last_commit": null, "files": 0, "lines": 0, "bytes": 0,
+                    "languages": [] })
+        );
+        assert_eq!(
+            detailed["languages"][0],
+            json!({ "name": "Rust", "percent": 75.0, "kind": "programming",
+                    "files": 1, "lines": 3, "bytes": 30 })
+        );
+        assert_eq!(
+            detailed["total"],
+            json!({ "files": 2, "lines": 4, "bytes": 40 })
+        );
+        assert_eq!(detailed["unrecognized_files"], 2);
+        assert_eq!(
+            detailed["skipped_files"],
+            json!({ "binary": 0, "generated": 0, "vendored": 0, "documentation": 0 })
+        );
+        assert_eq!(detailed["warnings"], json!([]));
     }
 }

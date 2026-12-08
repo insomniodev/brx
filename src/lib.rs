@@ -4,6 +4,7 @@
 //! its [`Args`]. [`analyze`] is the measurement underneath, for Rust callers
 //! that want the totals of a directory rather than a printed report, and
 //! [`projects`], [`git_summary`] and [`git_activity`] inspect it further.
+//! [`analyze_workspace`] measures each repository in a directory.
 //! [`analyze_commit`] measures what the directory held at a commit, and
 //! [`compare()`] tells what changed since.
 
@@ -19,19 +20,20 @@ mod scan;
 mod snapshot;
 mod workspace;
 
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-pub use crate::cli::{Args, Format, GroupBy, Unit};
+pub use crate::cli::{Args, Format, GroupBy, Sort, Unit};
 pub use crate::compare::{Comparison, FileChange, FileCount, Snapshot};
 pub use crate::error::Error;
 pub use crate::git::{Activity, Changes, GitSummary, Problem as GitProblem, Reference};
 pub use crate::language::{Kind, Language};
 pub use crate::project::{Ecosystem, Fact, Project};
-use crate::report::Workspace;
-use crate::report::{Delta, ProjectRow, Report, RepositoryRow, Selection, Trend, TrendPoint};
+use crate::report::{Delta, Overview, ProjectRow, Report, Selection, Trend, TrendPoint};
 pub use crate::scan::{Count, Scan, ScanOptions, Skipped, Stats, Warning, WarningKind};
+pub use crate::workspace::{Repository, Workspace};
 
 /// Scan the directory `root` as `options` say and return its totals by
 /// group and language, with the problems that left anything out. Fails only
@@ -55,6 +57,17 @@ fn check_root(root: &Path) -> Result<(), Error> {
             source,
         }),
     }
+}
+
+/// Find the git working trees in the directory `root`, `root` included, at
+/// any depth, where [`analyze`] with `options` would look, and scan each as
+/// `options` say. Each scan leaves out the working trees inside it, which
+/// have scans of their own, so that each file counts once; one that a scan
+/// would call vendored, as in `node_modules`, is a dependency and is not
+/// scanned. A working tree that cannot be scanned is kept with why. Fails
+/// only when `root` is not a readable directory or a glob does not parse.
+pub fn analyze_workspace(root: &Path, options: &ScanOptions) -> Result<Workspace, Error> {
+    workspace::scan(root, options)
 }
 
 /// Scan what the directory `root` held at the commit `reference` names in
@@ -146,7 +159,7 @@ pub fn run(
     // A workspace may hold no repository to scan, and so to parse them.
     scan::check_globs(&options)?;
     let warnings = match &args.compare[..] {
-        _ if args.repos => run_workspace(args, &options, &selection, width, out, warn)?,
+        _ if args.repos => run_overview(args, &options, &selection, width, out, warn)?,
         [] => run_scan(args, &options, &selection, width, out, warn)?,
         [reference] => run_compare(args, reference, &options, &selection, width, out, warn)?,
         references => run_trend(args, references, &options, &selection, width, out, warn)?,
@@ -251,10 +264,11 @@ fn ask_git(args: &Args, warnings: &mut Vec<Warning>) -> (Option<Activity>, Optio
 }
 
 /// Scan each repository of the workspace `args` name, one after another, as
-/// each scan is parallel already, and write the overview, returning how
-/// many warnings were printed. A repository that cannot be scanned is a
-/// warning.
-fn run_workspace(
+/// each scan is parallel already, and write the overview of those that
+/// `args` select, returning how many warnings were printed. A repository
+/// that cannot be scanned is a warning. The overview is partial when
+/// anything could not be read.
+fn run_overview(
     args: &Args,
     options: &ScanOptions,
     selection: &Selection,
@@ -262,39 +276,59 @@ fn run_workspace(
     out: &mut impl Write,
     warn: &mut impl Write,
 ) -> Result<usize, Error> {
-    let (paths, mut warnings) = workspace::repositories(&args.path)?;
-    let mut repositories = Vec::new();
-    for path in paths {
-        let scan = match analyze(&path, options) {
+    let workspace = analyze_workspace(&args.path, options)?;
+    let mut warnings = workspace.warnings;
+    // The walk names a file above a scan's root by its canonical path. One
+    // above a repository and in the workspace, the search or the scan of
+    // the repository around it reports already, by the path it walked.
+    let canonical = fs::canonicalize(&args.path).ok();
+    let above = |path: &Path, dir: &Path| {
+        canonical.as_ref().is_some_and(|c| path.starts_with(c)) && !path.starts_with(dir)
+    };
+    let mut listed = Vec::new();
+    for repository in &workspace.repositories {
+        let dir = workspace::within(&args.path, &repository.path);
+        let scan = match &repository.scan {
             Ok(scan) => scan,
-            Err(Error::NotADirectory(_)) => {
-                warnings.push(Warning::unreadable(path, &"not a directory"));
+            Err(error) => {
+                // The warning names the path: give only why.
+                let reason: &dyn fmt::Display = match error {
+                    Error::Unreadable { source, .. } => source,
+                    Error::NotADirectory(_) => &"not a directory",
+                    error => error,
+                };
+                warnings.push(Warning::unreadable(dir, reason));
                 continue;
             }
-            Err(Error::Unreadable { source, .. }) => {
-                warnings.push(Warning::unreadable(path, &source));
-                continue;
-            }
-            Err(error) => return Err(error),
         };
-        warnings.extend(scan.warnings.iter().cloned());
-        let name = path.file_name().unwrap_or(path.as_os_str());
-        let name = name.to_string_lossy().into_owned();
-        let last_commit = git::last_commit(&path).ok();
-        let row = RepositoryRow::new(name, &scan, last_commit, selection, args.long);
-        repositories.push(row);
+        let last_commit = git::last_commit(&dir).ok();
+        // A day written `YYYY-MM-DD` sorts as the calendar does.
+        let since = args.since.as_deref();
+        if since.is_some_and(|since| last_commit.as_deref().is_none_or(|day| day < since)) {
+            continue;
+        }
+        let own = scan.warnings.iter().filter(|warning| {
+            let path = warning.path.as_deref();
+            !path.is_some_and(|path| above(path, &dir))
+        });
+        warnings.extend(own.cloned());
+        let path = match scan::slash(&repository.path) {
+            path if path.is_empty() => String::from("."),
+            path => path,
+        };
+        listed.push((path, scan, last_commit));
     }
     warnings.sort();
+    // A rule above the workspace is a problem in the scan of each.
+    warnings.dedup();
     print_warnings(&warnings, warn);
     let count = warnings.len();
-    let workspace = Workspace {
-        unit: selection.unit,
-        repositories,
-        warnings: args.long.then_some(warnings),
-    };
+    // What could not be read is missing from the totals.
+    let partial = warnings.iter().any(|w| w.kind == WarningKind::Unreadable);
+    let overview = Overview::new(listed, selection, args.sort, partial, warnings, args.long);
     let written = match args.format {
-        Format::Text => report::write_workspace_text(&workspace, width, out),
-        Format::Json => report::write_workspace_json(&workspace, out),
+        Format::Text => report::write_overview_text(&overview, width, out),
+        Format::Json => report::write_overview_json(&overview, out),
     };
     written.and_then(|()| out.flush()).map_err(Error::Output)?;
     Ok(count)
