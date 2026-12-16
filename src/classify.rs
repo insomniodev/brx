@@ -43,6 +43,9 @@ pub struct Overrides {
 pub struct Attributes {
     /// The scan root, as the walker's paths begin.
     root: PathBuf,
+    /// The files of the root and the directories below it, when they do not
+    /// come from the disk: by directory relative to the root.
+    given: Option<HashMap<PathBuf, Given>>,
     /// Rules of the root's ancestors inside its repository, outermost first.
     ancestors: Vec<Link>,
     /// Rules of the root and the directories below it, keyed by their path
@@ -51,6 +54,14 @@ pub struct Attributes {
     /// For each directory relative to the root, the rule sets that set
     /// anything for its files, in the order they apply.
     chains: RwLock<HashMap<PathBuf, Chain>>,
+}
+
+/// A `.gitattributes` file that does not come from the disk.
+pub struct Given {
+    /// What to call the file in a problem.
+    pub name: PathBuf,
+    /// The file's contents.
+    pub text: String,
 }
 
 /// The rule sets that apply to the files of one directory, in order.
@@ -87,6 +98,28 @@ impl Attributes {
             .collect();
         Attributes {
             root: root.to_path_buf(),
+            given: None,
+            ancestors,
+            below: RwLock::new(HashMap::new()),
+            chains: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Prepare to look up attributes from files that are given rather than
+    /// read from the disk: those of the root's `ancestors`, outermost first
+    /// and each with the root's path relative to it, and those of the root
+    /// and the directories `below` it, by directory relative to the root.
+    pub fn given(ancestors: Vec<(PathBuf, Given)>, below: HashMap<PathBuf, Given>) -> Attributes {
+        let ancestors = ancestors
+            .into_iter()
+            .map(|(prefix, file)| Link {
+                rules: Arc::new(Rules::parse(&file.name, &file.text)),
+                base: Base::Ancestor(prefix),
+            })
+            .collect();
+        Attributes {
+            root: PathBuf::new(),
+            given: Some(below),
             ancestors,
             below: RwLock::new(HashMap::new()),
             chains: RwLock::new(HashMap::new()),
@@ -96,10 +129,15 @@ impl Attributes {
     /// The overrides for `path`, a file the walker found under the root
     /// (`root.join(relative)`).
     pub fn lookup(&self, path: &Path) -> Overrides {
+        match path.strip_prefix(&self.root) {
+            Ok(relative) => self.lookup_relative(relative),
+            Err(_) => Overrides::default(),
+        }
+    }
+
+    /// The overrides for the file `relative` to the root.
+    pub fn lookup_relative(&self, relative: &Path) -> Overrides {
         let mut overrides = Overrides::default();
-        let Ok(relative) = path.strip_prefix(&self.root) else {
-            return overrides;
-        };
         let dir = relative.parent().unwrap_or(Path::new(""));
         let cached = {
             let chains = self.chains.read().unwrap_or_else(PoisonError::into_inner);
@@ -178,14 +216,23 @@ impl Attributes {
         });
         // Read outside the map's lock; `OnceLock` makes racing threads wait
         // for one read rather than each reading the file.
-        let rules =
-            cell.get_or_init(|| Arc::new(Rules::load(&self.root.join(dir).join(FILE_NAME))));
+        let rules = cell.get_or_init(|| {
+            Arc::new(match &self.given {
+                None => Rules::load(&self.root.join(dir).join(FILE_NAME)),
+                // Parsed on first use, so that a file no lookup reaches
+                // reports no problem, as one on the disk is never read.
+                Some(given) => match given.get(dir) {
+                    Some(file) => Rules::parse(&file.name, &file.text),
+                    None => Rules::default(),
+                },
+            })
+        });
         Arc::clone(rules)
     }
 }
 
 /// The name of the file holding attribute rules.
-const FILE_NAME: &str = ".gitattributes";
+pub const FILE_NAME: &str = ".gitattributes";
 
 /// The directories above `root` whose `.gitattributes` apply to it, outermost
 /// first, each with `root`'s path relative to it; empty outside a repository.
@@ -837,6 +884,65 @@ mod tests {
         // A repository top that is the root itself has no ancestors.
         let top = dir.path().join("repo");
         assert_eq!(lookup(&top, "a.x").documentation, None);
+    }
+
+    #[test]
+    fn given_files_apply_as_those_on_the_disk_do() {
+        let given = |name: &str, text: &str| Given {
+            name: PathBuf::from(name),
+            text: text.to_owned(),
+        };
+        let ancestors = vec![
+            (
+                PathBuf::from("sub/root"),
+                given(
+                    "r:.gitattributes",
+                    "*.x linguist-vendored\nsub/root/a.x linguist-language=C\n",
+                ),
+            ),
+            (
+                PathBuf::from("root"),
+                given(
+                    "r:sub/.gitattributes",
+                    "*.x linguist-generated\n{a linguist-vendored\n",
+                ),
+            ),
+        ];
+        let below = HashMap::from([
+            (
+                PathBuf::new(),
+                given("r:sub/root/.gitattributes", "*.x -linguist-generated\n"),
+            ),
+            (
+                PathBuf::from("deep"),
+                given(
+                    "r:sub/root/deep/.gitattributes",
+                    "*.x linguist-documentation\n",
+                ),
+            ),
+            (
+                PathBuf::from("unused"),
+                given("r:sub/root/unused/.gitattributes", "{b linguist-vendored\n"),
+            ),
+        ]);
+        let attributes = Attributes::given(ancestors, below);
+        assert_eq!(
+            attributes.lookup_relative(Path::new("a.x")),
+            Overrides {
+                language: Some(String::from("C")),
+                vendored: Some(true),
+                generated: Some(false),
+                ..Overrides::default()
+            }
+        );
+        let deep = attributes.lookup_relative(Path::new("deep/er/b.x"));
+        assert_eq!(deep.documentation, Some(true));
+        assert_eq!(deep.language, None);
+        // Only the files a lookup reached are parsed, and so report problems.
+        let problems = attributes.into_problems();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].0, PathBuf::from("r:sub/.gitattributes"));
+        assert!(problems[0].1.starts_with("line 2: "), "{problems:?}");
     }
 
     #[test]
